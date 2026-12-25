@@ -128,6 +128,12 @@ Start with `avaya-status` in the container. It checks every link from the phone 
 `avaya-debug` records three minutes of a phone restart into one file. **It contains call audio, numbers, and the phone's scrambled login, so don't
 attach it to a public issue.** The other `avaya-` commands are small tests that were used to find out what the phone understands.
 
+## Development
+
+[`simulator/`](simulator/README.md) has a simulated 9670G and a small test PBX, so you can change the adapter and test real calls without the phone.
+One script sets it all up on a throwaway Ubuntu 24.04 machine, and another makes test calls and checks them. Its readme also describes how the phone
+talks to the adapter, and where the simulated phone differs from a real one.
+
 ## License
 
 Copyright (C) 2026 Harper Kelly

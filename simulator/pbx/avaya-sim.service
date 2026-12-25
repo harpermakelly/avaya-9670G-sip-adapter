@@ -1,0 +1,11 @@
+[Unit]
+Description=Addresses of the simulated phone, the adapter and the test PBX
+Before=nginx.service gnugk.service asterisk.service avaya-updater.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for i in 10 11 50; do ip addr replace 198.51.100.$i/32 dev lo; done'
+
+[Install]
+WantedBy=multi-user.target

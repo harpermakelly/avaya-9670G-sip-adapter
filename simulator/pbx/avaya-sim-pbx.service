@@ -1,0 +1,17 @@
+[Unit]
+Description=Test PBX for the simulated Avaya phone
+After=avaya-sim.service
+Requires=avaya-sim.service
+
+[Service]
+User=asterisk
+Group=asterisk
+RuntimeDirectory=avaya-sim
+StateDirectory=avaya-sim
+LogsDirectory=avaya-sim
+ExecStartPre=+/usr/bin/install -d -o asterisk -g asterisk /var/spool/avaya-sim
+ExecStart=/usr/sbin/asterisk -f -C /etc/avaya-sim/asterisk.conf
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
