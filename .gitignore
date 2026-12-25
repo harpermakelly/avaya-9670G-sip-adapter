@@ -1,0 +1,14 @@
+# Your settings, keys and packages stay on your machine
+settings.env
+*.private.pem
+updater/release-key.pem
+*.key
+dist/
+*.zip
+MANIFEST
+MANIFEST.sig
+# Recordings and logs can hold calls and logins
+*.pcap
+*.log
+*.tar.gz
+__pycache__/

@@ -1,0 +1,57 @@
+#!/bin/bash
+# Finds out how many and which kinds of buttons the phone takes for the SBM24, and which show their name. Your own buttons come back at the end.
+PATH=$PATH:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+export LC_ALL=C
+INI=/etc/gnugk/gnugk.ini; LOG=/var/log/gnugk/gnugk.log; O=/root/module.txt; : >$O
+OWN=$(sed -n 's/^Home=//p' $INI); LOGIN_WAIT=${LOGIN_WAIT:-100}; SETTLE=${SETTLE:-15}
+note() { echo "$*" | tee -a $O; }
+clean() { sed -i -e '/^AvayaEquipment=/d' -e '/^\[AvayaModule\(Labels\|Types\)\]$/,/^$/d' $INI; }
+restart() { systemctl restart gnugk; sleep 2; systemctl restart asterisk; }
+restore() { trap - EXIT; clean; /usr/local/bin/avaya-web --write; restart; echo "Your own buttons are back, the phone needs about a minute."; }
+trap restore EXIT; trap 'exit 1' INT TERM
+since() { tail -n +$((from+1)) $LOG; }
+logins() { since | grep -a "RRQ Received" | grep -avcF "$OWN:"; }
+pressed() { tail -n +$((mark+1)) $LOG | grep -a 'CCMS.from.*: 05 38 00' | sed 's/.*from [^ ]* 05 38 00 //' | tail -30 | tr '\n' ','; }
+EQ=0
+# what the phone was sent: all of it for a few buttons, otherwise the size and the end
+sent() { local h; h=$(since | grep -a "Login accepted, sending" | tail -1 | sed 's/.*sending //'); [ "$1" -le 2 ] || h="... ${h: -12}"; note "   sent $(since | grep -a "Login accepted, sending" | tail -1 | sed 's/.*sending //' | tr -d '\n' | wc -c | awk '{print $1/2}') bytes: $h"; }
+# round LETTER TYPE... : button 1 gets the first type, and so on. 0 if the phone logs in and stays logged in
+round() {
+	local name=$1 n t before; shift; clean
+	{ echo "[AvayaModuleLabels]"; for ((n = 1; n <= $#; n++)); do echo "1.$n=$name$n"; done
+	  echo; echo "[AvayaModuleTypes]"; for ((n = 1; n <= $#; n++)); do echo "1.$n=${!n}"; done; echo; cat $INI; } >/tmp/module.$$
+	sed "s/^\[Proxy\]\$/&\nAvayaEquipment=$EQ/" /tmp/module.$$ >$INI; rm -f /tmp/module.$$
+	systemctl stop gnugk; from=$(wc -l <$LOG); systemctl start gnugk; sleep 2; systemctl restart asterisk
+	for ((t = 0; t < LOGIN_WAIT; t += 2)); do
+		sleep 2
+		[ "$(logins)" -gt 6 ] && [ $t -ge 20 ] && break
+		since | grep -aq "Phone .* has signaling connection" || continue
+		before=$(logins); sleep "$SETTLE"
+		[ "$(logins)" -le $((before+1)) ] && { note "$name, $# of them (type $1, attached $EQ): accepted"; sent $#; return 0; }
+	done
+	note "$name, $# of them (type $1, attached $EQ): refused, $(logins) logins in $t seconds"; sent $#
+	return 1
+}
+ask() {
+	local x
+	read -rp "Which names starting with $1 does the SBM24 show? (such as: 1-24, or: nothing) " x; note "$1: shows $x"
+	read -rp "Does the list on the phone itself show them too (y/n)? " x; note "$1: on the phone $x"
+	mark=$(wc -l <$LOG)
+	read -rp "Handset down, press the top button of the SBM24 and wait 3 seconds. Does the speaker come on? Turn it off again. " x; note "$1: speaker $x: $(pressed)"
+}
+same() { local n; for ((n = 0; n < $2; n++)); do printf '%s ' $1; done; }
+most() { # LETTER TYPE : as many as the phone takes
+	local n
+	echo; echo "Buttons $1. The phone logs in again, a minute or two each time."
+	for n in 24 12 6 2; do round $1 $(same $2 $n) && { ask $1; return; }; done
+}
+echo "This takes 5 to 15 minutes and asks you something now and then. Ctrl+C stops the test and puts everything back."
+good=; for EQ in 0 96 16 32 64 128; do round Z 6 6 && { good=$EQ; break; }; done
+[ -n "$good" ] || { echo "The phone didn't take even two buttons, so the test stops here. Paste this back:"; cat $O; exit 1; }
+ask Z
+most A 6
+most B 227
+echo; echo "Buttons C, of different kinds."
+if round C 4 3 2 1 35 74 84; then ask C; else for t in 4 35 74; do round C$t $t; done; fi
+echo; echo "Done. Paste this back:"; cat $O

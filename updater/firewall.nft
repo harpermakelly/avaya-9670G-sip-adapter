@@ -1,0 +1,18 @@
+# Keeps the voice network and any other network of this machine apart.
+# Outside the voice network only the web pages (8043 buttons, 8044 versions) and ping answer, and nothing is passed on.
+table inet avaya
+delete table inet avaya
+table inet avaya {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		iifname { "lo", "@VOICE_IF@" } accept
+		ct state established,related accept
+		tcp dport { 8043, 8044 } accept
+		meta l4proto { icmp, ipv6-icmp } accept
+		udp dport { 68, 546 } accept
+		drop
+	}
+	chain forward {
+		type filter hook forward priority 0; policy drop;
+	}
+}

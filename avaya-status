@@ -1,0 +1,30 @@
+#!/bin/bash
+# What works and what doesn't, from the phone to FreePBX.
+PATH=$PATH:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+IP=$(sed -n 's/^Home=//p' /etc/gnugk/gnugk.ini); LOG=/var/log/gnugk/gnugk.log; bad=0
+ok() { echo "  OK    $*"; }; no() { echo "  FAIL  $*"; bad=1; }; na() { echo "  --    $*"; }
+REG=$( (sleep 0.5; printf 'rv\r\n'; sleep 1; printf 'quit\r\n') | nc -s "$IP" -w 3 "$IP" 7000 2>/dev/null | tr -d '\r\0')
+[ -n "$REG" ] && ok "gatekeeper is running on $IP" || no "gatekeeper is not answering (journalctl -u gnugk)"
+asterisk -rx "pjsip show registrations" 2>/dev/null | grep -q " Registered" && ok "signed in to FreePBX" || no "not signed in to FreePBX (check the extension number, secret and PBX_PORT)"
+grep -aq "|ACE:h323_ID" <<<"$REG" && ok "SIP side and phone side are connected" || no "Asterisk has not joined the gatekeeper (systemctl restart asterisk)"
+if grep -a "96xxupgrade\|46xxsettings" /var/log/nginx/avaya-http.log 2>/dev/null | tail -1 | grep -q .; then
+	ok "phone fetched its settings: $(tail -1 /var/log/nginx/avaya-http.log | cut -d' ' -f1,4,7,9)"
+else na "phone has not asked for its settings file yet"; fi
+PHONE=$(grep -a "^RCF|" <<<"$REG" | grep -v "|ACE:h323_ID" | head -1 | cut -d'|' -f2,3)
+if [ -n "$PHONE" ]; then ok "phone is logged in: $PHONE"
+	PIP=${PHONE%%:*}
+	ss -Htn state established | grep -F " $IP:" | grep -F " $PIP:" | grep -qv " $IP:80 " \
+		&& ok "call connection to the phone is open" \
+		|| no "no call connection to the phone (it shows \"connecting\"): $(grep -a 'CCMS.*\(accept\|has\|Connect\)' $LOG | tail -1 | cut -c1-19,60-160)"
+else
+	na "phone is not logged in. Recent attempts:"
+	grep -a "GRQ Received\|RRQ Received\|RRJ|" $LOG 2>/dev/null | grep -av "$IP:" | tail -3 | cut -c1-160 | sed 's/^/          /'
+fi
+on=$(asterisk -rx "devstate list" 2>/dev/null | sed -n "s/.*Custom:avaya-\([a-z-]*\)'  State: 'BUSY'.*/\1/p" | sed 's/^forward$/Forward all/; s/^forward-busy$/Fwd busy\/late/; s/^dnd$/DND/' | paste -sd,)
+echo "  Switched on: ${on:-nothing}"
+sent=$(grep -a "avaya-call:" /var/log/asterisk/messages.log 2>/dev/null | tail -5 | sed 's/^\(\[[^]]*\]\).*avaya-call:/          \1/')
+[ -n "$sent" ] && printf '  Calls sent on lately, and why:\n%s\n' "$sent"
+echo "  Last messages from the phone:"
+grep -a "CCMS.from" $LOG 2>/dev/null | tail -5 | sed 's/^\([^ ]* [^.]*\).*from/          \1/'
+exit $bad

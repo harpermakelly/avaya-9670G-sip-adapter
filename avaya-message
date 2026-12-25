@@ -1,0 +1,7 @@
+#!/bin/bash
+# Show a text on the phone. Example: avaya-message Dinner is ready
+# With a title of your own: avaya-message --title "Dinner" It is on the table
+PATH=$PATH:/usr/local/bin; title=
+[ "${1:-}" != --page ] || shift  # 2.15 needed this for a page
+if [ "${1:-}" = --title ]; then title=${2:-}; shift; shift || true; fi
+exec avaya-push --message "$title" "$*"

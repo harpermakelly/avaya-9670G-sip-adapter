@@ -1,0 +1,6 @@
+#!/bin/bash
+# Send a raw message to the phone, for finding out what it understands. Example: avaya-send a3802f0f
+PATH=$PATH:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin
+[[ "${1:-}" =~ ^([0-9a-fA-F]{2})+$ ]] || { echo "usage: avaya-send HEX"; exit 1; }
+IP=$(sed -n 's/^Home=//p' /etc/gnugk/gnugk.ini)
+(sleep 0.3; printf 'avayasend %s\r\n' "$1"; sleep 0.5; printf 'quit\r\n') | nc -s "$IP" -w 3 "$IP" 7000 2>/dev/null | tr -d '\r\0' | grep -a -m1 "phone(s)"  # the page and the helper use the same port, so their answers can show up too

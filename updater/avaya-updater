@@ -1,0 +1,815 @@
+#!/usr/bin/python3
+"""Installs, switches and rolls back versions of the Avaya adapter, from a web page or the command line.
+
+It is separate from the versions it manages, so it is still there after going back to one that had no web page.
+  --serve            the web page, port 8044
+  --keep             store the version that is running now, so it can be brought back in seconds
+  --add FILE.zip     check a package and store it
+  --own              put this tool's own files in place: avaya-rollback and the firewall
+  --installed DIR    DIR was installed by hand: store it like an uploaded one
+  --apply VERSION    switch to a stored version, and bring the running one back if that fails
+  --settings         use the settings in settings-new.env, and go back to the old ones if they don't work
+  --back             switch to the version that ran before this one
+"""
+import base64
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import html
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOME = "/opt/avaya-updater"
+VERSIONS = HOME + "/versions"
+STATUS = HOME + "/status.json"
+LOG = HOME + "/last.log"
+BUILD_LOG = "/var/log/avaya-build.log"
+KEY = HOME + "/release-key.pem"
+CONF = "/etc/avaya-adapter"
+SETTINGS = CONF + "/settings.env"
+NEW_SETTINGS, OLD_SETTINGS = HOME + "/settings-new.env", HOME + "/settings-old.env"
+SETTINGS_FROM = (2, 0)  # the first version whose settings can be changed from here
+BUTTONS = CONF + "/buttons.json"
+PASSWORD = CONF + "/web-password"
+VERSION_FILE = "/opt/avaya-adapter/version"
+SOURCES = "/opt/avaya-adapter/src"
+INI = "/etc/gnugk/gnugk.ini"
+UNITS = "/etc/systemd/system"
+PORT = 8044
+BUILD_FILES = 38  # that the gatekeeper is compiled from
+PHONE_WAIT = 150  # seconds for the phone to log in again
+BUTTONS_PORT = 8043
+MAX_ZIP, MAX_UNPACKED, MAX_FILES = 20 << 20, 100 << 20, 500
+SERVICES = ["gnugk", "asterisk", "nginx", "avaya-helper", "avaya-web"]
+OPTIONAL = ["avaya-helper", "avaya-web"]  # versions before 1.4 don't have these
+VERSION = re.compile(r"[0-9]{1,3}(\.[0-9]{1,3}){1,2}")
+# Everything a version installs. Not here: the settings, the buttons, the password, and what belongs to the updater.
+FILES = ["/usr/local/sbin/gnugk", "/usr/local/sbin/gnugk-addpasswd", "/etc/asterisk", "/etc/gnugk", "/etc/avaya-helper.conf",
+         "/etc/nginx/sites-available/avaya", "/srv/avaya", f"{UNITS}/gnugk.service", f"{UNITS}/avaya-helper.service",
+         f"{UNITS}/avaya-web.service", f"{UNITS}/asterisk.service.d/gnugk.conf"]
+TOOLS = "/usr/local/bin"
+OWN_TOOLS = ["avaya-updater", "avaya-rollback"]
+
+
+class Problem(Exception):
+    """Something to tell the user."""
+
+
+# ---------------------------------------------------------------- small helpers
+
+def run(*cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=kw.pop("timeout", 60), **kw)
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return default
+
+
+def write(path, data, mode=0o600):
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with open(fd, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def key_of(version):
+    return tuple(int(n) for n in version.split("."))
+
+
+def current():
+    v = read(VERSION_FILE)
+    if v is None and os.path.exists("/usr/local/sbin/gnugk"):
+        v = "1.2"  # the last one that didn't write its version down
+    return v
+
+
+def folder(version):
+    if not VERSION.fullmatch(version):
+        raise Problem("That is not a version number.")
+    return f"{VERSIONS}/{version}"
+
+
+def stored():
+    names = os.listdir(VERSIONS) if os.path.isdir(VERSIONS) else []
+    return sorted((v for v in names if VERSION.fullmatch(v)), key=key_of, reverse=True)
+
+
+def set_status(state, text, **more):
+    write(STATUS, json.dumps({"state": state, "text": text, "time": time.time(), **more}))
+
+
+def status():
+    try:
+        s = json.loads(read(STATUS, "{}")) or {"state": "idle", "text": ""}
+        if s.get("state") == "running" and "bar" in s:
+            s["percent"] = percent(*s["bar"], time.time() - s["time"])
+        return s
+    except ValueError:
+        return {"state": "idle", "text": ""}
+
+
+def percent(start, end, seconds, building, passed):
+    """How far along a change is. Each step covers start to end and usually takes that many seconds."""
+    done = min(passed / seconds, 0.95)
+    if building:
+        text = read(BUILD_LOG, "") or ""
+        fresh = os.path.exists(BUILD_LOG) and os.path.getmtime(BUILD_LOG) > time.time() - passed
+        done = max(min(done, 0.05), min(text.count("[CC]") / BUILD_FILES, 0.95) if fresh else 0)
+    return round(start + (end - start) * done)
+
+
+@contextlib.contextmanager
+def lock():
+    """One change at a time. The system drops the lock if the process dies."""
+    with open(HOME + "/lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Problem("Another change is still running.") from None
+        yield
+
+
+def busy():
+    try:
+        with lock():
+            return False
+    except Problem:
+        return True
+
+
+# ---------------------------------------------------------------- packages
+
+def signed_by_us(manifest, signature):
+    with tempfile.TemporaryDirectory() as d:
+        write(d + "/m", manifest)
+        write(d + "/s", signature)
+        return run("openssl", "pkeyutl", "-verify", "-pubin", "-inkey", KEY, "-rawin", "-in", d + "/m", "-sigfile", d + "/s").returncode == 0
+
+
+def check_package(data, trusted=False):
+    """Returns (version, {name: (content, mode)}), or raises Problem. Nothing is written or run before this passes."""
+    if len(data) > MAX_ZIP:
+        raise Problem("This file is too large to be an adapter version.")
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        infos = [i for i in z.infolist() if not i.is_dir()]
+        if len(infos) > MAX_FILES or sum(i.file_size for i in infos) > MAX_UNPACKED:
+            raise Problem("This file is too large to be an adapter version.")
+        files = {}
+        for i in infos:
+            top, _, name = i.filename.partition("/")
+            if top != "avaya-adapter" or not name or name.startswith("/") or ".." in name.split("/") or "\\" in name or name in files:
+                raise Problem("This is not an adapter version: it has unexpected file names.")
+            if (i.external_attr >> 16) & 0o170000 not in (0, 0o100000):
+                raise Problem("This is not an adapter version: it has links in it.")
+            files[name] = (z.read(i), 0o755 if (i.external_attr >> 16) & 0o100 else 0o644)
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError, ValueError):
+        raise Problem("This file is damaged or not a zip. Try downloading it again.") from None
+
+    if not os.path.exists(KEY):
+        raise Problem("This adapter has no signing key yet, so it can't check packages. The readme says how to make one.")
+    if "MANIFEST" in files and "MANIFEST.sig" in files:
+        manifest = files["MANIFEST"][0]
+        if not signed_by_us(manifest, files["MANIFEST.sig"][0]):
+            raise Problem("The signature is wrong, so this file was made with another key or was changed. Nothing was installed.")
+        listed = dict(reversed(line.split("  ", 1)) for line in manifest.decode().splitlines())
+        actual = {n: hashlib.sha256(c).hexdigest() for n, (c, _) in files.items() if n not in ("MANIFEST", "MANIFEST.sig")}
+        if listed != actual:
+            raise Problem("Some files in the zip are missing or changed. Nothing was installed.")
+        version = files["VERSION"][0].decode().strip()
+    else:
+        raise Problem("This file is not signed, so it can't be installed from here. Make packages with tools/build.sh.")
+    if not VERSION.fullmatch(version):
+        raise Problem("The version number in this file makes no sense.")
+    return version, files
+
+
+class AlreadyThere(Problem):
+    pass
+
+
+def add_package(data, replace=True):
+    version, files = check_package(data)
+    d = folder(version)
+    os.makedirs(d, 0o700, exist_ok=True)
+    old = d + "/package.zip"
+    if os.path.exists(old):
+        with open(old, "rb") as f:
+            same = f.read() == data
+        if not replace:
+            what = "This is the same file." if same else "This file is different from the one that is stored."
+            running = " It is the version that is running now." if version == current() else ""
+            raise AlreadyThere(f"Version {version} is already here.{running} {what} Replace it?")
+        if not same and os.path.exists(d + "/ready.tar.gz") and version != current():
+            os.unlink(d + "/ready.tar.gz")  # built from the other package
+    write(old, data)
+    write(d + "/notes", files["CHANGES"][0].decode().split("\n\n")[0] if "CHANGES" in files else read(d + "/notes", ""))
+    return version
+
+
+def add_folder(path):
+    """The zip of a folder that was unpacked and installed by hand. Leaves out what isn't ours, such as settings.env."""
+    names = [line.split("  ", 1)[1] for line in (read(path + "/MANIFEST", "") or "").splitlines()] + ["MANIFEST", "MANIFEST.sig"]
+    buf = io.BytesIO()
+    try:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for n in names:
+                z.write(f"{path}/{n}", "avaya-adapter/" + n)
+        add_package(buf.getvalue())
+    except (OSError, Problem) as e:
+        print("This version was changed by hand, so only its running copy is stored:", e)
+
+
+# ---------------------------------------------------------------- the running version
+
+def tools():
+    names = [n for n in os.listdir(TOOLS) if n.startswith("avaya-") and n not in OWN_TOOLS]
+    return [f"{TOOLS}/{n}" for n in sorted(names)]
+
+
+def fingerprint():
+    """Of the settings a stored version was made with. With other settings it has to be installed again."""
+    return hashlib.sha256((read(SETTINGS, "") or "").encode()).hexdigest()
+
+
+def keep():
+    """Store the running version, complete and ready to switch back to."""
+    version = current()
+    if not version:
+        raise Problem("No adapter is installed.")
+    d = folder(version)
+    os.makedirs(d, 0o700, exist_ok=True)
+    tmp = d + "/ready.new"
+    with tarfile.open(tmp, "w:gz", compresslevel=3) as t:
+        os.chmod(tmp, 0o600)
+        for path in [p for p in FILES if os.path.exists(p)] + tools():
+            t.add(path)
+    write(d + "/settings-hash", fingerprint())
+    os.replace(tmp, d + "/ready.tar.gz")
+    return version
+
+
+def is_ready(version):
+    d = folder(version)
+    return os.path.exists(d + "/ready.tar.gz") and read(d + "/settings-hash") == fingerprint()
+
+
+def remove_running():
+    for path in FILES + tools():
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.unlink(path)
+
+
+def adapt_buttons(version):
+    """Versions before 1.6 stop at a Redial button in the list. Set it aside for them."""
+    data = json.loads(read(BUTTONS, "null") or "null")
+    if not data:
+        return
+    aside = CONF + "/buttons-set-aside"
+    if key_of(version) < (1, 6) and "Redial" in data["features"]:
+        data["features"].remove("Redial")
+        write(aside, "Redial")
+    elif key_of(version) >= (1, 6) and read(aside) == "Redial":
+        if "Redial" not in data["features"]:
+            data["features"].append("Redial")
+        os.unlink(aside)
+    else:
+        return
+    write(BUTTONS, json.dumps(data, indent=1))
+
+
+def stop_all():
+    for s in reversed(SERVICES[:2] + OPTIONAL):
+        run("systemctl", "stop", s)
+
+
+def start_all():
+    run("systemctl", "daemon-reload")
+    for s in SERVICES:
+        if s in OPTIONAL and not os.path.exists(f"{UNITS}/{s}.service"):
+            continue
+        run("systemctl", "enable", "-q", s)
+        run("systemctl", "restart", s)
+        if s == "gnugk":
+            time.sleep(2)
+
+
+def restore(version):
+    stop_all()
+    for s in OPTIONAL:
+        run("systemctl", "disable", "-q", s)
+    remove_running()
+    with tarfile.open(folder(version) + "/ready.tar.gz") as t:
+        t.extractall("/", filter="fully_trusted")
+    os.makedirs(os.path.dirname(VERSION_FILE), exist_ok=True)
+    write(VERSION_FILE, version + "\n", 0o644)
+    adapt_buttons(version)
+    if os.path.exists(TOOLS + "/avaya-web") and os.path.exists(BUTTONS):
+        r = run(TOOLS + "/avaya-web", "--write")  # the buttons as they are now
+        if r.returncode:
+            print("could not write the buttons:", r.stderr[-500:], flush=True)
+    own_files()
+    start_all()
+
+
+def own_files():
+    """What an older version's installer may have replaced."""
+    write(TOOLS + "/avaya-rollback", f"#!/bin/sh\n# Back to the version that ran before this one\nexec {HOME}/avaya-updater --back\n", 0o755)
+    ip = home_address()
+    if not ip:
+        return
+    voice = next((line.split()[1] for line in run("ip", "-o", "-4", "addr").stdout.splitlines() if line.split()[3].startswith(ip + "/")), None)
+    rules = read(HOME + "/firewall.nft")
+    if voice and rules:
+        write(CONF + "/firewall.nft", rules.replace("@VOICE_IF@", voice) + "\n", 0o644)
+        shutil.copy(HOME + "/avaya-firewall.service", UNITS)
+        run("systemctl", "daemon-reload")
+        run("systemctl", "enable", "-q", "avaya-firewall")
+        run("systemctl", "restart", "avaya-firewall")
+
+
+def home_address():
+    m = re.search(r"^Home=([0-9.]+)", read(INI, "") or "", re.M)
+    return m and m.group(1)
+
+
+def answers(ip, port):
+    try:
+        with socket.create_connection((ip, port), 3, (ip, 0)):
+            return True
+    except OSError:
+        return False
+
+
+def signed_in():
+    return " Registered" in run("asterisk", "-rx", "pjsip show registrations").stdout
+
+
+def phone_logged_in():
+    ip = home_address()
+    try:
+        with socket.create_connection((ip, 7000), 3, (ip, 0)) as s:
+            s.settimeout(2)
+            time.sleep(0.3)
+            s.sendall(b"rv\r\n")
+            text = b""
+            with contextlib.suppress(OSError):
+                while b"Number of Endpoints" not in text:
+                    part = s.recv(65536)
+                    if not part:
+                        break
+                    text += part
+    except (OSError, TypeError):
+        return False
+    lines = text.replace(b"\0", b"").decode("utf-8", "replace").splitlines()
+    return any(line.startswith("RCF|") and "ACE:h323_ID" not in line for line in lines)
+
+
+def in_call():
+    return bool(re.search(r"^[1-9]\d* active channel", run("asterisk", "-rx", "core show channels count").stdout, re.M))
+
+
+def check_running(was_signed_in):
+    """Waits for the parts to come up, returns what is wrong."""
+    wrong = "it did not start"
+    end = time.time() + 90
+    while time.time() < end:
+        ip = home_address()
+        if not (ip and answers(ip, 7000) and answers(ip, 1720)):
+            wrong = "the phone side (gnugk) did not start"
+        elif not answers(ip, 1820):
+            wrong = "the FreePBX side (Asterisk) did not start"
+        elif was_signed_in and not signed_in():
+            wrong = "it could not sign in to FreePBX"
+        else:
+            return ""
+        time.sleep(3)
+    return wrong
+
+
+# ---------------------------------------------------------------- settings
+
+def setting(name, text=None):
+    m = re.search(rf"^{name}=(['\"]?)(.*)\1\s*$", (read(SETTINGS, "") or "") if text is None else text, re.M)
+    return m.group(2) if m else ""
+
+
+def phone_login(text=None):
+    """What install.sh makes of an empty PHONE_LOGIN."""
+    return setting("PHONE_LOGIN", text) or (setting("EXT", text) + "00")[:4]
+
+
+def new_settings(form):
+    """Checks what was typed on the page, returns the new settings file. An empty secret or PIN stays as it was."""
+    ext, login, secret, pin = (str(form.get(k, "")).strip() for k in ("ext", "login", "secret", "pin"))
+    if not re.fullmatch(r"[0-9]{2,10}", ext):
+        raise Problem("The FreePBX extension must be 2 to 10 digits.")
+    if not re.fullmatch(r"[0-9]{3,7}", login) or login == "1999":
+        raise Problem("The phone login must be 3 to 7 digits, and not 1999.")
+    if secret and not re.fullmatch(r"[A-Za-z0-9]+", secret):
+        raise Problem("The secret can only have letters and digits. Change it in FreePBX first.")
+    if pin and not re.fullmatch(r"[0-9]{4,8}", pin):
+        raise Problem("The phone PIN must be 4 to 8 digits.")
+    if json.loads(read(BUTTONS, "null") or "null") and json.loads(read(BUTTONS)).get("forward") == ext:
+        raise Problem("Calls are forwarded to that extension. Change that on the buttons page first.")
+    old = text = read(SETTINGS, "") or ""
+    for name, value in (("EXT", ext), ("PHONE_LOGIN", login), ("SIP_SECRET", secret), ("PHONE_PASSWORD", pin)):
+        if value:
+            text, n = re.subn(rf"^{name}=.*$", f"{name}={value}", text, flags=re.M)
+            if not n:
+                text += f"\n{name}={value}"
+    if text == old or (login == phone_login(old) and ext == setting("EXT", old) and not secret and not pin):
+        raise Problem("Nothing was changed.")
+    return text + "\n"
+
+
+def put_back_settings():
+    if os.path.exists(OLD_SETTINGS):
+        shutil.copy(OLD_SETTINGS, SETTINGS)
+        os.unlink(OLD_SETTINGS)
+
+
+# ---------------------------------------------------------------- switching
+
+def install(version, log, config_only=False):
+    """Runs the version's own installer. The phone keeps working while it compiles."""
+    with open(folder(version) + "/package.zip", "rb") as f:
+        _, files = check_package(f.read())
+    work = HOME + "/work"
+    shutil.rmtree(work, ignore_errors=True)
+    for name, (content, mode) in files.items():
+        path = f"{work}/avaya-adapter/{name}"
+        os.makedirs(os.path.dirname(path), 0o700, exist_ok=True)
+        write(path, content, mode)
+    settings = kept = read(SETTINGS)
+    if key_of(version) < SETTINGS_FROM and len(phone_login()) != 4:  # those only know logins of 4 digits
+        settings += f"\nPHONE_LOGIN={old_login()}"
+    write(work + "/avaya-adapter/settings.env", settings + "\n")
+    # Older installers only compile what looks changed, and don't clear away what newer versions added
+    for d in os.listdir(SOURCES + "/gnugk") if os.path.isdir(SOURCES + "/gnugk") else []:
+        if d.startswith("obj_") and not config_only:
+            shutil.rmtree(f"{SOURCES}/gnugk/{d}")
+    adapt_buttons(version)
+    if os.path.isdir("/etc/asterisk.orig"):
+        shutil.rmtree("/etc/asterisk")
+        run("cp", "-a", "/etc/asterisk.orig", "/etc/asterisk")
+    env = {"PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"), "HOME": "/root", "AVAYA_UPDATER": "1", **({"AVAYA_CONFIG_ONLY": "1"} if config_only else {}),
+           **{k: v for k, v in os.environ.items() if k.lower().endswith("_proxy") or k == "GIT_SSL_CAINFO"}}
+    r = subprocess.run(["bash", work + "/avaya-adapter/install.sh"], stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env)
+    write(SETTINGS, kept + "\n")  # installers copy theirs over it
+    if r.returncode:
+        raise Problem("the installer stopped with an error")
+    for s in OPTIONAL:
+        if s not in files:
+            run("systemctl", "disable", "-q", "--now", s)
+            for path in (f"{UNITS}/{s}.service", f"{TOOLS}/{s}"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+    for path in tools():
+        if os.path.basename(path) not in files:
+            os.unlink(path)
+    write(VERSION_FILE, version + "\n", 0o644)
+    shutil.rmtree(work, ignore_errors=True)
+    own_files()
+
+
+def old_login():
+    return (phone_login() + "00")[:4]
+
+
+def apply(version, settings=None):
+    """Switches to a version, or keeps the one that is running and gives it new settings."""
+    with lock():
+        old = current()
+        version = version or old
+        d = folder(version)
+        ready = is_ready(version) and version != old
+        if not ready and not os.path.exists(d + "/package.zip"):
+            raise Problem(f"Version {version} is not stored here.")
+        if not os.path.exists(SETTINGS):
+            raise Problem("The settings file is missing. Run the installer by hand once.")
+        if in_call():
+            raise Problem("The phone is on a call. Try again when it has ended.")
+        phone_was_in, sip_was_in = phone_logged_in(), signed_in()
+        info = {"version": version, "from": old}
+        set_status("running", f"Saving version {old} first." if old else "Getting ready.", bar=[0, 10, 15, False], **info)
+        with open(LOG, "w") as log:
+            keep()
+            before = read(SETTINGS)
+            if settings:
+                shutil.copy(SETTINGS, OLD_SETTINGS)
+            write(HOME + "/unfinished", old)
+            try:
+                if settings:
+                    set_status("running", "Putting the new settings in place.", bar=[10, 60, 15, False], **info)
+                    write(SETTINGS, settings)
+                    install(version, log, config_only=True)
+                elif ready:
+                    set_status("running", f"Switching to version {version}.", bar=[10, 40, 15, False], **info)
+                    restore(version)
+                else:
+                    set_status("running", f"Building version {version}. This takes 3 to 20 minutes, and the phone works until the last minute.", bar=[10, 75, 600, True], **info)
+                    install(version, log)
+                set_status("running", f"Version {version} is in place. Checking that it works.", bar=[75, 85, 20, False], **info)
+                wrong = check_running(sip_was_in or bool(settings))
+                if wrong:
+                    raise Problem(wrong)
+                keep()
+            except Exception as e:  # whatever it was, the working version comes back
+                print("failed:", repr(e), file=log, flush=True)
+                reason = str(e) if isinstance(e, Problem) else f"an unexpected error ({e})"
+                put_back_settings()
+                set_status("running", f"{'The new settings' if settings else 'Version ' + version} failed: {reason}. Bringing back {old}.", bar=[50, 95, 30, False], **info)
+                restore(old)
+                wrong = check_running(sip_was_in)
+                os.unlink(HOME + "/unfinished")
+                back = f"Version {old} is running again." if not wrong else f"Version {old} is back, but {wrong}."
+                if settings:
+                    back = "The old ones are back and working." if not wrong else f"The old ones are back, but {wrong}."
+                    set_status("failed", f"The new settings were not kept: {reason}. {back}", **info)
+                else:
+                    set_status("failed", f"Version {version} was not installed: {reason}. {back}", **info)
+                return False
+            if old != version:
+                write(HOME + "/before", old)
+            os.unlink(HOME + "/unfinished")
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(OLD_SETTINGS)
+        text = f"Version {version} is running."
+        login, was = (phone_login() if key_of(version) >= SETTINGS_FROM else old_login()), (phone_login(before) if key_of(old) >= SETTINGS_FROM else old_login())
+        if settings:
+            text = "The new settings work, FreePBX accepted them."
+        if login != was or setting("PHONE_PASSWORD") != setting("PHONE_PASSWORD", before):
+            text += f" Now log in on the phone with extension {login} and its PIN."
+        elif phone_was_in:
+            set_status("running", text + " Waiting for the phone to log in again.", bar=[85, 100, 90, False], **info)
+            end = time.time() + PHONE_WAIT
+            while not phone_logged_in() and time.time() < end:
+                time.sleep(3)
+            text += " The phone is logged in." if phone_logged_in() else " The phone has not logged in again yet. Restart it, or go back to the version before."
+        set_status("ok", text, **info)
+        return True
+
+
+def recover():
+    """The machine stopped in the middle of a change: bring back the version that worked."""
+    old = read(HOME + "/unfinished")
+    if not old:
+        return
+    try:
+        with lock():
+            set_status("running", f"The last change was cut short. Bringing back version {old}.")
+            put_back_settings()
+            restore(old)
+            os.unlink(HOME + "/unfinished")
+            set_status("failed", f"The last change was cut short, so version {old} was brought back.")
+    except Problem:
+        pass  # the change is still running, only this page was restarted
+
+
+def start_settings(form):
+    if key_of(current() or "0.0") < SETTINGS_FROM:
+        raise Problem("Settings can only be changed here from version 2.0 on.")
+    text = new_settings(form)
+    if in_call():
+        raise Problem("The phone is on a call. Try again when it has ended.")
+    if busy():
+        raise Problem("Another change is still running.")
+    write(NEW_SETTINGS, text)
+    start_unit("--settings")
+
+
+def start_apply(version):
+    folder(version)
+    if version not in stored():
+        raise Problem("That version is not stored here.")
+    if busy():
+        raise Problem("Another change is still running.")
+    start_unit("--apply", version)
+
+
+def start_unit(*args):
+    set_status("running", "Starting.", bar=[0, 2, 5, False])
+    # its own unit, so that restarting this page doesn't stop it
+    r = run("systemd-run", "--quiet", "--collect", "--unit=avaya-update", HOME + "/avaya-updater", *args)
+    if r.returncode:
+        set_status("failed", "Could not start the change: " + r.stderr.strip()[-200:])
+
+
+# ---------------------------------------------------------------- web page
+
+STYLE = """
+:root{color-scheme:light dark;--bg:light-dark(#f4f5f3,#161a19);--panel:light-dark(#fff,#1f2524);--ink:light-dark(#1b2322,#e6ebe9);
+--soft:light-dark(#5b6765,#9aa7a4);--line:light-dark(#d9dedb,#35403d);--accent:light-dark(#0b6b5d,#5cc9b5);--on:light-dark(#fff,#0c1f1b);--bad:light-dark(#b3261e,#ff9c93)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:24px 16px}h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:28px 0 8px}
+p{margin:0 0 12px}a{color:var(--accent)}.soft{color:var(--soft)}.bad{color:var(--bad)}
+input,button{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);min-width:0;max-width:100%}
+button{cursor:pointer}button.main{background:var(--accent);border-color:var(--accent);color:var(--on)}button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#warn,#bar{display:none}.on #warn{display:block;font-weight:600;font-size:17px;margin:0 0 4px}.on #bar{display:block;width:100%;height:14px;margin:12px 0 4px;accent-color:var(--accent)}
+#box.on{background:light-dark(#fff3d1,#3a2f12);border:2px solid light-dark(#d79a00,#e0b64a)}#box.on #percent{display:inline}#percent{display:none}
+#dots{display:none}#box.on #dots{display:inline-flex;gap:5px;margin-left:10px}#dots i{width:7px;height:7px;border-radius:50%;background:var(--accent);animation:dot 1.2s infinite ease-in-out}
+#dots i:nth-child(2){animation-delay:.2s}#dots i:nth-child(3){animation-delay:.4s}@keyframes dot{0%,60%,100%{opacity:.25;translate:0}30%{opacity:1;translate:0 -4px}}
+@media(prefers-reduced-motion:reduce){@keyframes dot{0%,100%{opacity:.25}50%{opacity:1}}}
+#box p{margin:0}#box{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:16px 0}
+ul{list-style:none;margin:0;padding:0}li{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:12px 0;border-top:1px solid var(--line)}
+li p{margin:0}li button{white-space:nowrap;flex-shrink:0}form{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}form label{display:grid;gap:4px;align-content:start}form div{grid-column:1/-1}.up{display:flex;gap:8px;flex-wrap:wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:var(--soft)}
+"""
+SCRIPT = """
+const $=i=>document.getElementById(i);let running=RUNNING;
+const show=(t,bad)=>{$('status').textContent=t;$('status').className=bad?'bad':''};
+const box=(on,p)=>{$('box').className=on?'on':'';if(p==null){$('bar').removeAttribute('value');$('percent').textContent=''}else{$('bar').value=p;$('percent').textContent=p+'%'}
+ document.title=on?(p==null?'':p+'% ')+'Installing':'Avaya versions'};
+const lock=on=>document.querySelectorAll('button').forEach(b=>b.disabled=on);
+const send=async(url,body)=>{const r=await fetch(url,{method:'POST',headers:{'X-Avaya':'1'},body});const t=await r.text();if(!r.ok)throw Object.assign(new Error(t),{status:r.status});return t};
+const begin=async v=>{lock(true);try{await send('/apply/'+v);running=true;show('Starting.');box(true,0);$('box').scrollIntoView({block:'center'})}catch(e){show(e.message,true);lock(false)}};
+document.querySelectorAll('[data-version]').forEach(b=>b.onclick=()=>{if(confirm(b.dataset.ask))begin(b.dataset.version)});
+if($('settings'))$('settings').onsubmit=async v=>{v.preventDefault();const d=Object.fromEntries(new FormData($('settings')));
+ if(!confirm('Extension '+d.ext+' must exist in FreePBX with this secret. The phone logs in as '+d.login+'. Save and restart now?'))return;
+ lock(true);try{await send('/settings',JSON.stringify(d));running=true;show('Starting.');box(true,0);$('box').scrollIntoView({block:'center'})}catch(e){show(e.message,true);$('box').scrollIntoView({block:'center'});lock(false)}};
+$('upload').onclick=async()=>{const f=$('file').files[0];if(!f)return show('Choose a zip first.',true);lock(true);show('Uploading and checking.');
+ try{let v;try{v=await send('/upload',f)}catch(e){if(e.status!==409)throw e;if(!confirm(e.message)){lock(false);return show('Nothing was replaced.')}v=await send('/upload?replace',f)}
+  if(confirm('This is version '+v+', and it is genuine and complete. Install it now?'))await begin(v);else location.reload()}
+ catch(e){show(e.message,true);lock(false)}};
+setInterval(async()=>{if(!running)return;try{const s=await(await fetch('/status')).json();show(s.text,s.state==='failed');box(s.state==='running',s.percent);
+ if(s.state!=='running'){running=false;setTimeout(()=>location.reload(),1500)}}catch(e){show('Waiting for the adapter to answer again.')}},2000);
+if(running){lock(true);box(true)}
+"""
+
+
+def page(host):
+    e = html.escape
+    now, before, s = current(), read(HOME + "/before"), status()
+    running = busy()
+    rows = ""
+    for v in stored():
+        ready = is_ready(v)
+        notes = read(f"{VERSIONS}/{v}/notes", "") or ""
+        state = "Running now" if v == now else "Ready, switches in under a minute" if ready else "Builds first, 3 to 20 minutes"
+        ask = f"Switch from version {now} to {v}? The phone logs in again."
+        button = "" if v == now else f'<button data-version="{e(v)}" data-ask="{e(ask)}">{"Go back" if v == before else "Switch"}<span hidden> to {e(v)}</span></button>'
+        rows += f'<li><div><p><b>{e(v)}</b> <span class="soft">{state}</span></p><p class="soft">{e(notes)}</p></div>{button}</li>'
+    log = (read(LOG, "") or "")[-3000:] if s.get("state") == "failed" else ""
+    buttons = f'<p><a href="http://{e(host)}:{BUTTONS_PORT}/">Buttons page</a></p>' if os.path.exists(f"{UNITS}/avaya-web.service") else ""
+    form = f"""<h2>Extension and phone login</h2><p class="soft">Make or change the extension in FreePBX first. If FreePBX doesn’t accept it, the old settings come back by themselves.</p>
+<form id="settings" autocomplete="off"><label>Extension in FreePBX<input name="ext" inputmode="numeric" required value="{e(setting('EXT'))}"></label>
+<label>Its secret<input name="secret" type="password" autocomplete="new-password" placeholder="Leave empty to keep it"></label>
+<label>Extension you type on the phone<input name="login" inputmode="numeric" required value="{e(phone_login())}"></label>
+<label>PIN you type on the phone<input name="pin" type="password" inputmode="numeric" autocomplete="new-password" placeholder="Leave empty to keep it"></label>
+<div><button class="main">Save and restart</button></div></form>""" if key_of(now or "0.0") >= SETTINGS_FROM else ""
+    return f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Avaya versions</title><style>{STYLE}</style><main><h1>Avaya versions</h1>
+<p class="soft">Version {e(now or "none")} is running.</p>{buttons}
+<div id="box" class="{'on' if running else ''}"><p id="warn">Working on it. The phone will log out and back in.</p>
+<p id="status" role="status" class="{'bad' if s.get('state') == 'failed' else ''}">{e(s.get('text') or 'Nothing has been changed from here yet.')}</p>
+<progress id="bar" max="100" aria-label="Progress"></progress><span id="percent" class="soft"></span><span id="dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
+{f'<details><summary>What the installer said</summary><pre>{e(log)}</pre></details>' if log else ''}
+<h2>Install a new version</h2><p class="soft">The zip is checked before anything is replaced. If the new version fails to start, the current one comes back by itself.</p>
+<div class="up"><input type="file" id="file" accept=".zip" aria-label="Zip file"><button class="main" id="upload">Upload</button></div>
+<h2>Versions</h2><p class="soft">Settings, buttons and this password stay the same when you switch.</p><ul>{rows}</ul>{form}</main>
+<script>{SCRIPT.replace('RUNNING', 'true' if running else 'false')}</script></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version, sys_version, timeout = "avaya-updater", "", 60
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, body="", ctype="text/html", extra=()):
+        body = body.encode()
+        self.send_response(code)
+        for k, v in (("Content-Type", ctype + "; charset=utf-8"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+                     ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), *extra):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def allowed(self):
+        password = (read(PASSWORD, "") or "").encode()
+        kind, _, token = self.headers.get("Authorization", "").partition(" ")
+        try:
+            given = base64.b64decode(token).partition(b":")[2] if kind == "Basic" else b""
+        except ValueError:
+            given = b""
+        if password and hmac.compare_digest(given, password):
+            return True
+        time.sleep(1)
+        self.reply(401, "Password needed", "text/plain", [("WWW-Authenticate", 'Basic realm="Avaya versions"')])
+        return False
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        if self.path == "/status":
+            s = status()
+            if s.get("state") == "running" and not busy() and time.time() - s["time"] > 20:
+                s = {"state": "failed", "text": "The change stopped unexpectedly. Restart the container to bring the working version back."}
+            self.reply(200, json.dumps(s), "application/json")
+        elif self.path == "/":
+            self.reply(200, page(re.sub(r":\d+$", "", self.headers.get("Host", ""))))
+        else:
+            self.reply(404, "Not found", "text/plain")
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        # another website can't send this header, so it can't use the saved password
+        if self.headers.get("X-Avaya") != "1":
+            return self.reply(403, "Not allowed", "text/plain")
+        size = self.headers.get("Content-Length", "0")
+        if not size.isdigit() or int(size) > MAX_ZIP:
+            self.close_connection = True
+            return self.reply(413, "This file is too large to be an adapter version.", "text/plain")
+        data = self.rfile.read(int(size))
+        try:
+            if self.path in ("/upload", "/upload?replace"):
+                if busy():
+                    raise Problem("Another change is still running.")
+                self.reply(200, add_package(data, self.path != "/upload"), "text/plain")
+            elif self.path == "/settings":
+                try:
+                    form = json.loads(data)
+                    start_settings(form if isinstance(form, dict) else {})
+                except ValueError:
+                    raise Problem("The settings could not be read.") from None
+                self.reply(200, "started", "text/plain")
+            elif self.path.startswith("/apply/"):
+                start_apply(self.path[len("/apply/"):])
+                self.reply(200, "started", "text/plain")
+            else:
+                self.reply(404, "Not found", "text/plain")
+        except AlreadyThere as e:
+            self.reply(409, str(e), "text/plain")
+        except Problem as e:
+            self.reply(400, str(e), "text/plain")
+
+
+def main():
+    os.umask(0o077)
+    os.makedirs(VERSIONS, 0o700, exist_ok=True)
+    what, arg = (sys.argv[1:] + ["", ""])[:2]
+    try:
+        if what == "--serve":
+            threading.Thread(target=recover, daemon=True).start()
+            ThreadingHTTPServer(("", PORT), Handler).serve_forever()
+        elif what == "--keep":
+            keep()
+        elif what == "--add":
+            with open(arg, "rb") as f:
+                print("Stored version", add_package(f.read()))
+        elif what == "--own":
+            own_files()
+        elif what == "--installed":
+            add_folder(arg)
+            keep()
+        elif what == "--settings":
+            text = read(NEW_SETTINGS)
+            os.unlink(NEW_SETTINGS)
+            try:
+                good = apply(None, text + "\n")
+            except Problem as e:
+                set_status("failed", str(e))
+                raise
+            print(status()["text"])
+            sys.exit(0 if good else 1)
+        elif what in ("--apply", "--back"):
+            version = arg if what == "--apply" else read(HOME + "/before")
+            if not version:
+                raise Problem("There is no earlier version to go back to.")
+            try:
+                good = apply(version)
+            except Problem as e:
+                set_status("failed", str(e))
+                raise
+            print(status()["text"])
+            sys.exit(0 if good else 1)
+        else:
+            sys.exit(__doc__)
+    except Problem as e:
+        sys.exit(str(e))
+
+
+main()

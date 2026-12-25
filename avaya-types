@@ -1,0 +1,18 @@
+#!/bin/bash
+# Shows 14 test buttons of different types, to find out which type the Forwarding menu and the Features page list.
+PATH=$PATH:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+S=${1:-1}; INI=/etc/gnugk/gnugk.ini
+[[ "$S" =~ ^[0-9]{1,3}$ ]] || { echo "usage: avaya-types FIRST_TYPE"; exit 1; }
+restart() { systemctl restart gnugk; sleep 2; systemctl restart asterisk; }
+restore() { trap - EXIT; sed -i '/^\[AvayaButtonTypes\]$/,$d' $INI; /usr/local/bin/avaya-web --write; restart; echo "Your own buttons are back in about a minute."; }
+trap restore EXIT; trap 'exit 1' INT TERM
+sed -i '/^\[AvayaButtonLabels\]$/,$d' $INI
+{ echo "[AvayaButtonLabels]"; for i in $(seq 0 13); do echo "$((8+i))=Type $((S+i))"; done
+  echo; echo "[AvayaButtonTypes]"; for i in $(seq 0 13); do echo "$((8+i))=$((S+i))"; done; } >>$INI
+restart
+echo "In about a minute the phone has buttons named Type $S to Type $((S+13)). Some may be missing."
+read -rp "Which are in the Forwarding menu (physical Forward button)? " a
+read -rp "Which are on the Features page? " b
+read -rp "Which are on the main Phone page? " c
+echo; echo "Paste this back:"; echo "types $S-$((S+13)) forwarding: $a | features: $b | phone: $c"

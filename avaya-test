@@ -1,0 +1,42 @@
+#!/bin/bash
+# Finds out two things about the phone: how to open its line (1), and what its call log needs to record a number right (2).
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+[[ "${1:-}" =~ ^[12]?$ ]] || { echo "usage: avaya-test [1|2], without a number it does both"; exit 1; }
+PATH=$PATH:/usr/local/bin; LOG=/var/log/gnugk/gnugk.log; INI=/etc/gnugk/gnugk.ini; O=/root/test.txt; : >$O
+IP=$(sed -n 's/^Home=//p' $INI)
+phone() { grep -a 'CCMS.from' $LOG | sed 's/.*from [^ ]* //'; }
+note() { echo "$*" | tee -a $O; }
+reload() { (sleep 0.3; printf 'reload\r\n'; sleep 1; printf 'quit\r\n') | nc -s "$IP" -w 3 "$IP" 7000 >/dev/null 2>&1; }
+mode() { sed -i '/^AvayaDialDone=/d; s/^\[Proxy\]$/[Proxy]\nAvayaDialDone='"$1"'/' $INI; reload; }
+trap 'sed -i /^AvayaDialDone=/d $INI; reload' EXIT; trap 'exit 1' INT TERM
+try() { # CODE... : sends each one and shows what the phone answers
+	local code n a
+	for code; do
+		n=$(phone | wc -l); r=$(avaya-send $code)
+		[ "$r" = "Sent to 1 phone(s)." ] || { note "$code: not sent: $r"; return 1; }
+		sleep 1.2; a=$(phone | tail -n +$((n+1)) | tr '\n' ',')
+		[ -z "$a" ] || note "$code: $a"
+		# 80 02 = the line is open
+		case "$a" in *"80 02"*) note "$code OPENS THE LINE"; avaya-send 84 >/dev/null; sleep 1; return 0;; esac
+	done
+}
+if [ "${1:-1}" = 1 ]; then
+	CODES="80 81 82 83 85 86 87 8a 8b 8c 8d 8e 8f a28001 a28002 a28003 a28004 a28006 a28007 a28008 a28009 a2800c a2800d a2800e a2800f a3800901 a380090f a3800501 a380050f"
+	echo "== 1. Opening the line, about 2 minutes. Leave the phone alone, handset down. If its speaker comes on, that is the point."
+	note "quiet:"; try $CODES
+	echo "Now the same while the phone rings. Don't pick up."
+	asterisk -rx "channel originate OOH323/$(sed -n 's/^PHONE_LOGIN=//p' /etc/avaya-helper.conf) application Wait 60" >/dev/null; sleep 3
+	note "ringing:"; try $CODES
+	asterisk -rx "channel request hangup all" >/dev/null
+	read -rp "Did the speaker or a light come on at any point? " x; note "seen: $x"
+fi
+if [ "${1:-2}" = 2 ]; then
+	echo; echo "== 2. The call log. Restart the phone first and wait until it is logged in."
+	for m in 3 2 1 0; do mode $m
+		n=$(phone | wc -l)
+		read -rp "Pick up, type a two-digit extension by hand, wait until it rings, hang up. Newest outgoing number in the call log (or: none)? " x
+		read -rp "Is the phone's Redial button there (y/n)? " y
+		note "mode $m: $x, redial $y: $(phone | tail -n +$((n+1)) | tr '\n' ',')"
+	done
+fi
+echo; echo "Done. Paste this back:"; cat $O
