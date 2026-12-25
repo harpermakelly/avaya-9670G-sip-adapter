@@ -186,7 +186,7 @@ def check_package(data, trusted=False):
         raise Problem("This file is damaged or not a zip. Try downloading it again.") from None
 
     if not os.path.exists(KEY):
-        raise Problem("This adapter has no signing key yet, so it can't check packages. The readme says how to make one.")
+        raise Problem("This adapter has no signing key yet, so it can't check packages. Install a release by hand once, or make your own key. The readme explains both.")
     if "MANIFEST" in files and "MANIFEST.sig" in files:
         manifest = files["MANIFEST"][0]
         if not signed_by_us(manifest, files["MANIFEST.sig"][0]):

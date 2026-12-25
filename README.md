@@ -60,18 +60,10 @@ Any Ubuntu 24.04 machine will do. On Proxmox, for example:
 The container needs internet access to install. If the phones have a network of their own without internet, give the container two network
 cards. The adapter then keeps the networks apart: outside the phones' network, only the two web pages and ping answer, so SSH doesn't.
 
-### 3. Build your package
+### 3. Get the package
 
-The versions page only installs packages signed with your key, so you make the key once and build the package yourself. Do this on
-your own Linux computer (or WSL) with git, zip and OpenSSL 3:
-
-    git clone https://github.com/harpermakelly/avaya-9670G-sip-adapter
-    cd avaya-9670G-sip-adapter
-    tools/make-key.sh
-    tools/build.sh
-
-The package is now in `dist/`. The private key is in `~/.avaya-adapter/`. Back it up and never share it, because whoever has it can make
-packages that your adapter installs as root.
+Download `avaya-adapter-VERSION.zip` from the [latest release](https://github.com/harpermakelly/avaya-9670G-sip-adapter/releases/latest).
+If you want to change something in it, [build your own](#build-your-own-package) instead.
 
 ### 4. Install
 
@@ -102,8 +94,26 @@ Open `http://192.168.10.11:8043` to choose speed dials, call buttons, SBM24 butt
 
 ### Updates
 
-Run `git pull` and `tools/build.sh`, then upload the new zip at `http://192.168.10.11:8044`. If you changed something yourself, raise the number
-in `VERSION` first. If the new version doesn't start, the old one comes back by itself. `avaya-rollback` goes back by hand.
+Download the zip of the new release and upload it at `http://192.168.10.11:8044`. It has the same password as the buttons page. If the new version
+doesn't start, the old one comes back by itself. `avaya-rollback` goes back by hand.
+
+The page only installs packages that were signed with the same key as the one you installed, because a package runs as root. Releases are all signed with this
+project's key, so whoever holds that key could make a package your adapter accepts. If you'd rather trust only yourself, build your own.
+
+### Build your own package
+
+On your own Linux computer (or WSL) with git, zip and OpenSSL 3:
+
+    git clone https://github.com/harpermakelly/avaya-9670G-sip-adapter
+    cd avaya-9670G-sip-adapter
+    tools/make-key.sh
+    tools/build.sh
+
+The package is now in `dist/`. The private key is in `~/.avaya-adapter/`. Back it up and never share it.
+
+If the adapter already runs a release, install your first own package by hand: copy it to the container, unpack it over the old one with `unzip -o`, and run
+`./install.sh`, which keeps your settings. From then on the page takes your packages and no longer those from the releases. For the next version, run `git pull` or make your
+changes, raise the number in `VERSION`, and run `tools/build.sh`.
 
 ## Troubleshooting
 
@@ -122,7 +132,7 @@ Start with `avaya-status` in the container. It checks every link from the phone 
 | The second caller doesn't show up | Turn on call waiting for the extension in FreePBX. |
 | Buttons on the SBM24 don't work | Its cable goes from the phone's MOD port to the port with the phone icon, and its IEEE switch must be on H. |
 | The picture or a new setting doesn't show | The phone reads its settings only when it starts. Use Restart phone on the buttons page. |
-| "Made with another key" when uploading | The package was signed with another key than the one the adapter was installed with. Use your first key, or copy the package over and run `./install.sh` by hand. |
+| "Made with another key" when uploading | The package was signed with another key than the one you installed, for example your own instead of the release's. Install it by hand once, see [Build your own package](#build-your-own-package). |
 | The build fails | See `/var/log/avaya-build.log`. It needs internet access and Ubuntu 24.04. Debian 12 has no Asterisk package. |
 
 `avaya-debug` records three minutes of a phone restart into one file. **It contains call audio, numbers, and the phone's scrambled login, so don't
