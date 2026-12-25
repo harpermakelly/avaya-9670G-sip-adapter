@@ -10,7 +10,7 @@ openssl pkey -in "$KEY" -pubout | cmp -s - updater/release-key.pem || { echo "up
 command -v zip >/dev/null || { echo "Install zip first."; exit 1; }
 OUT=$PWD/dist/avaya-adapter-$(cat VERSION).zip
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; S=$T/avaya-adapter; mkdir "$S"
-# Only what belongs in a package, so settings.env and keys can't end up in it
+# Only what belongs in a package, so settings.env and keys can't end up in it. The simulator stays out too.
 cp -a CHANGES LICENSE README.md VERSION install.sh settings.env.example avaya-* patches templates updater tools "$S/"
 cd "$S"
 if grep -rlE 'BEGIN ([A-Z]+ )?PRIVATE KEY' --exclude=build.sh .; then echo "There is a private key in the files above."; exit 1; fi

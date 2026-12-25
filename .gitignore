@@ -12,3 +12,4 @@ MANIFEST.sig
 *.log
 *.tar.gz
 __pycache__/
+simulator/phone/obj_*/
