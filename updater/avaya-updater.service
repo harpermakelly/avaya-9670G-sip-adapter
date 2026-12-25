@@ -1,0 +1,12 @@
+[Unit]
+Description=Web page for the versions of the Avaya adapter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/avaya-updater/avaya-updater --serve
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=GNU Gatekeeper with Avaya CCMS support
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=gnugk
+Group=gnugk
+Environment=OPENSSL_CONF=/etc/gnugk/openssl-legacy.cnf
+EnvironmentFile=/etc/default/gnugk
+ExecStart=/usr/local/sbin/gnugk -c /etc/gnugk/gnugk.ini $GNUGK_TRACE -o /var/log/gnugk/gnugk.log
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,43 @@
+#!/bin/bash
+# Looks for a way to open the phone's speaker from here: codes first, then a page that has the phone dial by itself.
+PATH=$PATH:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+LOG=/var/log/gnugk/gnugk.log; O=/root/speaker.txt; : >$O
+phone() { grep -a 'CCMS.from' $LOG | sed 's/.*from [^ ]* //'; }
+note() { echo "$*" | tee -a $O; }
+answers() { # COUNT : what the phone said after its first COUNT messages, on one line
+	phone | tail -n +$(($1+1)) | tr '\n' ','; }
+try() { # CODE... : sends each one, then asks the phone if its line is open (88). 80 02 = open, 80 01 = closed
+	local code n a r
+	for code; do
+		n=$(phone | wc -l); r=$(avaya-send "$code")
+		[ "$r" = "Sent to 1 phone(s)." ] || { note "$code: not sent: ${r:-no answer from the gatekeeper}"; return 1; }
+		sleep 1; avaya-send 88 >/dev/null; sleep 0.7; a=$(answers "$n"); note "$code: ${a:-no answer}"
+		case "$a" in *"80 02"*) note "$code OPENS THE LINE"; sleep 1; avaya-send 84 >/dev/null; sleep 2;; esac
+	done
+}
+trap 'asterisk -rx "channel request hangup all" >/dev/null 2>&1' EXIT; trap 'exit 1' INT TERM
+asterisk -rx "core show channels count" | grep -q "^0 active channel" || { echo "The phone is on a call. Hang up first."; exit 1; }
+CODES="89 a2800f 8289 89a2800f 4089a2800f a3801800a2800f a3802f0fa2800f 89a3802f0f 4089a3830402a3802f0f a2810f a28102 a2a00f"
+
+echo "== 1 of 3. Codes, about a minute. Handset down, leave the phone alone and watch if its speaker comes on."
+note "version $(cat /opt/avaya-adapter/version)"; note "quiet:"; try $CODES || exit 1
+echo "Now the same while the phone rings. Don't pick up."
+asterisk -rx "channel originate OOH323/$(sed -n 's/^PHONE_LOGIN=//p' /etc/avaya-helper.conf) application Wait 60" >/dev/null; sleep 3
+note "ringing:"; try $CODES
+asterisk -rx "channel request hangup all" >/dev/null; sleep 2; avaya-send a380200f >/dev/null
+read -rp "Did the speaker come on at any point (y/n)? " x; note "seen: $x"
+
+echo; echo "== 2 of 3. Closing."
+read -rp "Press Speaker on the phone so you hear the dial tone, then press Enter here. "
+n=$(phone | wc -l); avaya-send a2800e >/dev/null; sleep 1; avaya-send 88 >/dev/null; sleep 0.7; note "close: $(answers "$n")"
+read -rp "Did the speaker go off (y/n)? " x; note "went off: $x"
+avaya-send 84 >/dev/null
+
+echo; echo "== 3 of 3. The phone dials by itself. It has to be restarted once after installing 2.6."
+read -rp "Handset down. Which number may it call, such as 100? " to
+if [[ "$to" =~ ^[0-9*]+$ ]]; then
+	n=$(phone | wc -l); note "$(avaya-push "$to" 2>&1)"; sleep 5; note "push $to: $(answers "$n")"
+	read -rp "What did the phone do? " x; note "seen: $x"
+fi
+echo; echo "Done. Paste this back:"; cat $O

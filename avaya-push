@@ -1,0 +1,168 @@
+#!/usr/bin/python3
+"""Have the phone call a number by itself: it gets a web page that dials, the way Avaya describes for its browser. Example: avaya-push 100
+Or show a text on it: avaya-push --message "Dinner" It is on the table"""
+import glob
+import html
+import http.client
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import time
+from urllib.parse import urlencode
+
+FOLDER = "/srv/avaya"  # what nginx serves to the phone
+PAGE = """<?xml version="1.0"?>
+<!DOCTYPE wml PUBLIC "-//WAPFORUM//DTD WML 1.3//EN" "http://www.wapforum.org/DTD/wml13.dtd">
+<wml><card id="call" title="Calling">
+<onevent type="ontimer"><go href="wtai://wp/mc;{0}"/></onevent><timer value="1"/>
+<p><a href="wtai://wp/mc;{0}">Call {0}</a></p>
+</card></wml>
+"""
+TEXT = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE wml PUBLIC "-//WAPFORUM//DTD WML 1.3//EN" "http://www.wapforum.org/DTD/wml13.dtd">
+<wml><card id="text" title="{0}"><p>{1}</p></card></wml>
+"""
+TOP_LINE = '<?xml version="1.0" encoding="UTF-8"?>\n<Response><Topline>{}</Topline></Response>\n'
+MESSAGES = f"{FOLDER}/messages.wml"  # the first page of the phone's browser: the last messages
+KEPT = "/etc/avaya-adapter/messages"
+LONGEST = 400
+LONGEST_TITLE = 30
+PUSH = '<?xml version="1.0"?><Push alert="{2}" type="{4}" mode="{3}"><go href="http://{0}/{1}" method="get"></go></Push>'
+
+
+def registrations(home):
+    """What the gatekeeper lists. It wants a moment before each command."""
+    text = b""
+    with socket.create_connection((home, 7000), 5, (home, 0)) as s:
+        time.sleep(0.5)
+        s.sendall(b"rv\r\n")
+        time.sleep(1)
+        s.sendall(b"quit\r\n")
+        while part := s.recv(65536):
+            text += part
+    return text.replace(b"\0", b"").replace(b"\r", b"").decode("utf-8", "replace")
+
+
+def in_page(text):
+    """In these pages $ starts a variable, and $$ is the character."""
+    return "<br/>".join(html.escape(line).replace("$", "$$") for line in text.splitlines())
+
+
+def write(name, content):
+    with open(f"{FOLDER}/{name}", "w") as f:
+        f.write(content)
+        os.fchmod(f.fileno(), 0o644)
+
+
+def keep(title="", text=None):
+    """Adds a message to the page with the last five."""
+    kept = []
+    if os.path.exists(KEPT):
+        with open(KEPT) as f:
+            kept = json.load(f)
+    if text:
+        kept = [[time.strftime("%b %d, %H:%M") + (f", {title}" if title else ""), text], *kept][:5]
+        with open(KEPT, "w") as f:
+            json.dump(kept, f)
+    write("messages.wml", TEXT.format("Messages, latest first", "<br/>".join(f"{in_page(when)}: {in_page(what)}" for when, what in kept) or "No messages yet."))
+
+
+def push(home, phone, name, alert, mode, kind):
+    """Has the phone fetch a file, and tells if it did."""
+    try:
+        c = http.client.HTTPConnection(phone, 80, timeout=8, source_address=(home, 0))
+        c.request("POST", "/forms/push", urlencode({"XMLData": PUSH.format(home, name, alert, mode, kind)}), {"Content-Type": "application/x-www-form-urlencoded"})
+        r = c.getresponse()
+        r.read()
+    except (OSError, http.client.HTTPException) as e:
+        sys.exit(f"The phone at {phone} does not take pages: {e}. Restart the phone, so it reads its new settings.")
+    said = "; ".join(f"{k}: {v}" for k, v in r.getheaders() if "push" in k.lower())
+    print(f"{kind}, {mode}: the phone answered {r.status} {r.reason}{'; ' + said if said else ''}")
+    until = time.time() + 8  # it may ring first
+    while time.time() < until:
+        time.sleep(0.5)
+        with open("/var/log/nginx/avaya-http.log", errors="replace") as f:
+            if name in f.read():
+                print("It fetched the page.")
+                return True
+    print("It did not fetch the page.")
+    return False
+
+
+def on_call():
+    channels = subprocess.run(["asterisk", "-rx", "core show channels count"], capture_output=True, text=True, timeout=10).stdout
+    return bool(re.search(r"^[1-9]\d* active channel", channels, re.M))
+
+
+def in_window(text, seconds):
+    """Shows the text in the window that the phone opens for sound, in small print."""
+    p = subprocess.Popen(["avaya-ring", "--say", str(seconds), " ".join(text.split())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    for line in p.stdout:
+        if line.startswith("Shown"):
+            return True
+        print(line.rstrip())
+    return False
+
+
+def send_message(home, phone, title, text):
+    """As a page. If the phone doesn't take the page, there are smaller ways to show a text."""
+    keep(title, text)
+    name = f"dial-{secrets.token_hex(4)}"
+    write(name + ".wml", TEXT.format(in_page(title) or time.strftime("Message, %H:%M"), in_page(text)))
+    write(name + ".xml", TOP_LINE.format(html.escape(" ".join(text.split()))))
+    for mode in "normal", "barge":
+        if push(home, phone, name + ".wml", "2", mode, "display"):
+            return print("Shown on the phone.")
+    if in_window(f"{title}: {text}" if title else text, 60):
+        return print("Shown in a small window on the phone, for a minute.")
+    if push(home, phone, name + ".xml", "2", "barge", "topline"):
+        return print("Shown as one line at the top, for 30 seconds.")
+    sys.exit("The phone did not take the message.")
+
+
+def show_on_top(home, phone, text):
+    """One line above everything else, which leaves a call on the screen alone."""
+    name = f"dial-{secrets.token_hex(4)}.xml"
+    write(name, TOP_LINE.format(html.escape(" ".join(text.split()))))
+    return push(home, phone, name, "2", "barge", "topline")
+
+
+def main():
+    if sys.argv[1:] == ["--init"]:
+        return keep()
+    top = " ".join(sys.argv[2:])[:60].strip() if sys.argv[1:2] == ["--top"] else ""
+    text = " ".join(sys.argv[3:]).strip() if sys.argv[1:2] == ["--message"] else None
+    title = " ".join(sys.argv[2].split()) if text else ""
+    if text is None and not top and (len(sys.argv) != 2 or not re.fullmatch(r"[0-9*]{1,20}", sys.argv[1])):
+        sys.exit("usage: avaya-push NUMBER, or avaya-push --message TITLE TEXT, or avaya-push --top TEXT")
+    if text is not None and not 1 <= len(text) <= LONGEST:
+        sys.exit(f"The message must have 1 to {LONGEST} characters.")
+    if len(title) > LONGEST_TITLE:
+        sys.exit(f"The title can have {LONGEST_TITLE} characters.")
+    # A message would cover the buttons for the call
+    if text and on_call():
+        sys.exit("The phone is on a call. Send the message again when it is over.")
+    with open("/etc/gnugk/gnugk.ini") as f:
+        home = re.search(r"^Home=(.+)$", f.read(), re.M).group(1).strip()
+    listed = registrations(home)
+    phones = [m for m in re.findall(r"^RCF\|([0-9.]+):\d+\|(.*)$", listed, re.M) if "ACE:h323_ID" not in m[1]]
+    if not phones:
+        sys.exit("The phone is not logged in.")
+    for old in glob.glob(FOLDER + "/dial-*"):
+        if time.time() - os.path.getmtime(old) > 60:
+            os.unlink(old)
+    phone = phones[0][0]
+    if top:
+        return show_on_top(home, phone, top)
+    if text:
+        return send_message(home, phone, title, text)
+    name = f"dial-{secrets.token_hex(4)}.wml"  # a new name each time, so the phone can't use a page it kept
+    write(name, PAGE.format(sys.argv[1]))
+    push(home, phone, name, "0", "barge", "display")
+
+
+main()

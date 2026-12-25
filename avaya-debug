@@ -1,0 +1,19 @@
+#!/bin/bash
+# Records 3 minutes of phone traffic and full logs into one file. Restarts the gatekeeper, so not during a call.
+PATH=$PATH:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin
+set -e
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+SECS=${1:-180}; IP=$(sed -n 's/^Home=//p' /etc/gnugk/gnugk.ini)
+D=$(mktemp -d); OUT=/root/avaya-debug-$(date +%Y%m%d-%H%M).tgz; START=$(date +%H:%M:%S)
+cleanup() { echo 'GNUGK_TRACE=-ttt' >/etc/default/gnugk; systemctl restart gnugk; sleep 1; systemctl restart asterisk; }
+trap cleanup EXIT
+echo 'GNUGK_TRACE=-ttttt' >/etc/default/gnugk
+systemctl restart gnugk; sleep 1; systemctl restart asterisk
+tcpdump -q -i any -w "$D/phone.pcap" "host $IP and not udp portrange 5060-5061 and not port 22" 2>/dev/null & T=$!
+echo "Recording since $START for $SECS seconds. Now restart the phone, log in, lift the handset and dial."
+sleep "$SECS"; kill $T 2>/dev/null || true; wait $T 2>/dev/null || true
+cp /var/log/gnugk/gnugk.log "$D/"; cp /var/log/nginx/avaya-http.log "$D/" 2>/dev/null || true
+tail -2000 /var/log/asterisk/messages.log >"$D/asterisk.log" 2>/dev/null || true
+/usr/local/bin/avaya-status >"$D/status.txt" 2>&1 || true
+tar -C "$D" -czf "$OUT" .; rm -rf "$D"; chmod 600 "$OUT"
+echo "Saved $OUT"

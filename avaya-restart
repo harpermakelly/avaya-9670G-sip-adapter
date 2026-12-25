@@ -1,0 +1,108 @@
+#!/usr/bin/python3
+"""Restart the phone from here. An Avaya phone restarts when its server logs it out in the right way, and which way that is
+for this phone is found by trying. It counts as restarted once it fetches its settings file, which it only does at a start."""
+import fcntl
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+LOG, STATUS, KNOWN = "/var/log/nginx/avaya-http.log", "/run/avaya-restart", "/etc/avaya-adapter/restart-reason"
+# H.225 reasons for a logout: maintenance, undefined, expired, please register again
+REASONS = ["4", "3", "1", "0"]
+
+
+def say(text):
+    print(text, flush=True)
+    with open(STATUS + ".new", "w") as f:
+        f.write(text)
+    os.replace(STATUS + ".new", STATUS)
+
+
+def gatekeeper(home, *command):
+    """What the gatekeeper answers. It wants a moment before each command."""
+    text = b""
+    with socket.create_connection((home, 7000), 5, (home, 0)) as s:
+        time.sleep(0.5)
+        for c in command:
+            s.sendall(c.encode() + b"\r\n")
+            time.sleep(1)
+        s.sendall(b"quit\r\n")
+        while part := s.recv(65536):
+            text += part
+    return text.replace(b"\0", b"").replace(b"\r", b"").decode("utf-8", "replace")
+
+
+def phones(home):
+    return [m[0] for m in re.findall(r"^RCF\|([0-9.]+):\d+\|(.*)$", gatekeeper(home, "rv"), re.M) if "ACE:h323_ID" not in m[1]]
+
+
+def fetched(phone, start):
+    """True if the phone asked for its settings file since then."""
+    with open(LOG, "rb") as f:
+        if os.path.getsize(LOG) >= start:  # smaller means a new log was started
+            f.seek(start)
+        text = f.read().decode("utf-8", "replace")
+    return any(line.startswith(phone + " ") and "46xxsettings.txt" in line for line in text.splitlines())
+
+
+def log_out(home, phone, reason):
+    """"restarted", "back" for a phone that only logged in again, or "gone"."""
+    start = os.path.getsize(LOG) if os.path.exists(LOG) else 0
+    if "logged out" not in gatekeeper(home, f"avayalogout {phone} {reason}"):
+        sys.exit(say("The gatekeeper did not log the phone out."))
+    begin, back = time.time(), None
+    while time.time() < begin + 240:
+        time.sleep(2)
+        if fetched(phone, start):
+            return "restarted"
+        if phone in phones(home):
+            back = back or time.time()
+            if time.time() > back + 15:
+                return "back"
+        else:
+            back = None
+    return "gone"
+
+
+def main():
+    if os.geteuid():
+        sys.exit("Run this as root.")
+    lock = open("/run/avaya-restart.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("The phone is already being restarted.")
+    with open("/etc/gnugk/gnugk.ini") as f:
+        home = re.search(r"^Home=(.+)$", f.read(), re.M).group(1).strip()
+    if re.search(r"^[1-9]\d* active channel", subprocess.run(["asterisk", "-rx", "core show channels count"], capture_output=True, text=True, timeout=10).stdout, re.M):
+        sys.exit(say("The phone is on a call. Hang up first."))
+    found = phones(home)
+    if not found:
+        sys.exit(say("The phone is not logged in, so it can't be restarted from here. Unplug its network cable for a few seconds."))
+    phone, reasons = found[0], REASONS
+    if os.path.exists(KNOWN):
+        with open(KNOWN) as f:
+            known = f.read().strip()
+        reasons = [r for r in REASONS if r == known] + [r for r in REASONS if r != known]
+    for n, reason in enumerate(reasons, 1):
+        say("Restarting the phone." if n == 1 else f"The phone only logged in again. Trying another way ({n} of {len(reasons)}).")
+        result = log_out(home, phone, reason)
+        if result == "gone":
+            sys.exit(say("The phone has not come back after four minutes. Unplug its network cable for a few seconds."))
+        if result == "restarted":
+            with open(KNOWN, "w") as f:
+                f.write(reason + "\n")
+            say("The phone is restarting. That takes a minute or two.")
+            until = time.time() + 300
+            while phone not in phones(home):
+                if time.time() > until:
+                    sys.exit(say("The phone restarted, but has not logged in yet. Have a look at its screen."))
+                time.sleep(3)
+            return say(f"The phone restarted and is logged in again. It has its new settings. (Way {reason})")
+    sys.exit(say("The phone logged in again each time, but never restarted. Unplug its network cable for a few seconds instead."))
+
+
+main()

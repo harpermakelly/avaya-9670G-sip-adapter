@@ -1,0 +1,11 @@
+[Unit]
+Description=Avaya voicemail light and Message button
+After=gnugk.service asterisk.service
+
+[Service]
+ExecStart=/usr/local/bin/avaya-helper
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

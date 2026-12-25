@@ -1,0 +1,431 @@
+#!/usr/bin/perl
+# Links Asterisk and the gatekeeper for the Avaya: voicemail light, do not disturb, forwarding, and opening the line for buttons that call a number.
+use strict; use warnings;
+use IO::Socket::INET; use IO::Select; use Time::HiRes 'time'; use POSIX ();
+$| = 1;
+$SIG{CHLD} = 'IGNORE';    # nobody asks how show_on_top ended
+my %c = map { /^(\w+)=(.*)$/ ? ($1 => $2) : () } do { open my $f, '<', '/etc/avaya-helper.conf' or die "no config: $!"; <$f> };
+my ($poll, $repeat) = (5, 60);    # seconds: asking for the voicemail state, telling the phone again
+my ($gk, $ast, $lights, $told) = (undef, undef, '', 0);
+my ($calls, %lit) = ('');    # numbers on a call now, and the SBM24 buttons lit for them
+my $third = 0;    # Transfer or Conference was pressed, and the first call waits
+my ($lines, %line_lit) = ('');    # what the gatekeeper was told about the 3 lines, and the light of each
+my ($ring_off, $ring_on) = (0, 0);    # when the short ring for a second call stops, and when it comes again
+my $held_at = 0;    # when Hold was pressed last, or a call taken back
+my $hold_lit = '';    # the light of the Hold buttons
+my @partner;    # who the Avaya talked to, for when Transfer or Conference has parked them
+my %dialled;    # the number the Avaya called to reach this channel, which keeps it when it changes lines
+my %answered;    # for each call the Avaya made: the channel of who answered it
+
+sub ami {    # one action, returns the reply
+	my $id = int(rand(1e9));
+	print {$ast} join("\r\n", @_, "ActionID: $id"), "\r\n\r\n";
+	local $/ = "\r\n\r\n";
+	local $SIG{ALRM} = sub { die "Asterisk does not answer\n" };
+	alarm 10;
+	while (my $r = <$ast>) { if ($r =~ /ActionID: $id\r/) { alarm 0; return $r; } }
+	alarm 0;
+	die "Asterisk closed the connection\n";
+}
+
+sub connect_all {
+	$ast = IO::Socket::INET->new(PeerAddr => '127.0.0.1:5038', Timeout => 5) or die "Asterisk is not up\n";
+	$ast->autoflush(1); { local $/ = "\r\n"; my $banner = <$ast>; }
+	ami('Action: Login', 'Username: helper', "Secret: $c{AMI_SECRET}", 'Events: off') =~ /Success/ or die "Asterisk refused the login\n";
+	$gk = IO::Socket::INET->new(PeerAddr => "$c{ADAPTER_IP}:7000", LocalAddr => $c{ADAPTER_IP}, Timeout => 5) or die "gatekeeper is not up\n";
+	$gk->autoflush(1);
+	$told = 0; %lit = (); ($lines, %line_lit) = (''); $hold_lit = '';
+}
+
+sub value { my $r = ami('Action: Getvar', "Variable: $_[0]"); return $r =~ /^Value: (.*?)\r/m ? $1 : ''; }
+
+sub lamp { my ($n, $on, $module) = @_; printf {$gk} "avayasend a3%02x%s%02x\r\n", 0x80 + ($module // 0), ($on ? '2f' : '20'), $n; }
+
+# What can be switched on and off, and the name Asterisk keeps its state under
+my %switch = ('dnd' => 'Custom:avaya-dnd', 'forward all' => 'Custom:avaya-forward', 'forward busy' => 'Custom:avaya-forward-busy');
+
+sub is_on { return value("DEVICE_STATE($switch{$_[0]})") eq 'BUSY' ? 1 : 0; }
+
+sub set_switch {
+	my ($name, $on) = @_;
+	ami('Action: Setvar', "Variable: DEVICE_STATE($switch{$name})", 'Value: ' . ($on ? 'BUSY' : 'NOT_INUSE')) =~ /Success/
+		or print "could not switch $name\n";
+}
+
+# Forward all would hide the other one, so only one of the two is on
+sub switch_to {
+	my ($name, $on) = @_;
+	set_switch($_, 0) for grep { $on && $name =~ /^forward/ && /^forward/ && $_ ne $name } keys %switch;
+	set_switch($name, $on);
+}
+
+sub press {
+	my $name = $_[0];
+	if ($name =~ /^forward/ && !is_on($name) && (buttons())[1] eq '') {
+		print "asking for the number to forward to\n";
+		ami('Action: Originate', "Channel: OOH323/$c{PHONE_LOGIN}", 'Context: avaya-forward-number', 'Exten: s', 'Priority: 1',
+			'CallerID: Forward to? <0>', "Variable: SWITCH=$switch{$name}", 'Timeout: 20000', 'Async: true');
+	}
+	else { switch_to($name, !is_on($name)); }
+}
+
+sub call_phone {    # rings the phone, picking up connects the number
+	my ($number, $name) = @_;
+	print "calling the phone for $number\n";
+	ami('Action: Originate', "Channel: OOH323/$c{PHONE_LOGIN}", 'Context: avaya-dial', "Exten: $number", 'Priority: 1',
+		"CallerID: $name <$number>", 'Timeout: 20000', 'Async: true');
+}
+
+sub busy { return ami('Action: CoreStatus') =~ /^CoreCurrentCalls: 0\r/m ? 0 : 1; }
+
+sub actions {    # everything with "Action: X" that Asterisk lists, as one hash each
+	my ($action, $done) = @_;
+	print {$ast} "Action: $action\r\n\r\n";
+	local $/ = "\r\n\r\n";
+	local $SIG{ALRM} = sub { die "Asterisk does not answer\n" };
+	alarm 10;
+	my @list;
+	while (my $r = <$ast>) {
+		if ($r =~ /^Event: $done\r/m) { alarm 0; return @list; }
+		push @list, { $r =~ /^(\w+): (.*?)\r$/mg } if $r =~ /^Event: /;
+	}
+	alarm 0;
+	die "Asterisk closed the connection\n";
+}
+
+sub the_phone {    # the Avaya's channel, a connected one first
+	my $up = $_[0];
+	my ($avaya) = sort { ($up->{$b}{ChannelStateDesc} eq 'Up') <=> ($up->{$a}{ChannelStateDesc} eq 'Up') || $a cmp $b } grep { /^OOH323/ } keys %$up;
+	return $avaya;
+}
+
+sub set_global { my ($name, $value) = @_; ami('Action: Setvar', "Variable: $name", "Value: $value"); }
+
+sub move {    # sends channels to other steps of the dialplan, two at the same moment: [channel, context, step], ...
+	my ($first, $second) = @_;
+	my @a = ('Action: Redirect', "Channel: $first->[0]", "Context: $first->[1]", "Exten: $first->[2]", 'Priority: 1');
+	push @a, "ExtraChannel: $second->[0]", "ExtraContext: $second->[1]", "ExtraExten: $second->[2]", 'ExtraPriority: 1' if $second;
+	my $r;
+	for (1 .. 20) {    # "not up" is also the answer while Asterisk is still connecting the call
+		$r = ami(@a);
+		return if $r =~ /Success/;
+		last if $r !~ /not up/;
+		select undef, undef, undef, 0.1;
+	}
+	print "could not move $first->[0]: ", $r =~ /^Message: (.*?)\r/m, "\n";
+}
+
+sub move_all { while (my @two = splice @_, 0, 2) { move(@two); } }
+
+sub look_at_lines {    # everything about the 3 lines, from Asterisk
+	my %s = (up => { map { $_->{Channel} => $_ } actions('CoreShowChannels', 'CoreShowChannelsComplete') });
+	my $up = $s{up};
+	$s{now} = value('AVAYA_NOW');
+	for my $n (1 .. 3) {
+		for (qw(LINE RING)) { my $ch = value("AVAYA_$_$n"); $s{$_}{$n} = $ch if $ch ne '' && $up->{$ch}; }
+		my $room = value("AVAYA_ROOM$n");
+		$s{ROOM}{$n} = $room if $room ne '';
+	}
+	$s{avaya} = the_phone($up);
+	my $me = $s{avaya} ? $up->{$s{avaya}} : {};
+	$s{place} = $me->{Context} // '';
+	$s{ringing} = ($me->{ChannelStateDesc} // '') ne 'Up';
+	my $bridge = $me->{BridgeId} // '';
+	$s{with} = [grep { $bridge ne '' && /^PJSIP/ && ($up->{$_}{BridgeId} // '') eq $bridge } sort keys %$up];
+	for (values %$up) { push @{$s{in}{$1}}, $_->{Channel} if $_->{Channel} =~ /^PJSIP/ && ($_->{Context} // '') eq 'avaya-room' && ($_->{ApplicationData} // '') =~ /^(\d+)/; }
+	$s{conference} = $s{avaya} && ($s{ROOM}{$s{now}} // '') ne '' && $s{place} =~ /^avaya-(line|quiet)$/;
+	return \%s;
+}
+
+sub off_hold {    # Asterisk can't move a phone that is in the hold steps, it would hang up. So the call comes back for a moment first.
+	my ($s) = @_;
+	my $wait = $held_at + 0.8 - time;    # Hold was just pressed, and Asterisk may still be on its way there
+	if ($wait > 0) { select undef, undef, undef, $wait; $s = look_at_lines(); }
+	return $s if !$s->{avaya} || $s->{place} ne 'avaya-hold';
+	ami('Action: PlayDTMF', "Channel: $s->{avaya}", 'Digit: A', 'Receive: true');
+	for (1 .. 20) {
+		select undef, undef, undef, 0.05;
+		$s = look_at_lines();
+		return $s if $s->{place} ne 'avaya-hold';
+	}
+	print "the call did not come back from hold\n";
+	return $s;
+}
+
+sub to_line {    # a line button: what is on the phone now is put on hold, and the phone goes to line $n
+	my $n = $_[0];
+	my $s = look_at_lines();
+	return if !$s->{avaya} || $s->{ringing} || ($n eq $s->{now} && $s->{place} !~ /^avaya-(hold|quiet)$/);
+	# just answered, and Asterisk hasn't connected the two yet: moving the phone now would lose the caller
+	for (1 .. 15) {
+		last if $s->{conference} || @{$s->{with}} || !grep { $_->{ChannelStateDesc} eq 'Up' && ($_->{BridgeId} // '') eq '' && $_->{Channel} =~ /^PJSIP/
+			&& (($_->{Application} // '') eq 'AppDial' || (($_->{Application} // '') eq 'Dial' && ($_->{ApplicationData} // '') =~ /^OOH323/)) } values %{$s->{up}};
+		select undef, undef, undef, 0.1;
+		$s = look_at_lines();
+		return if !$s->{avaya};
+	}
+	$s = off_hold($s);
+	return if !$s->{avaya} || ($n eq $s->{now} && $s->{place} !~ /^avaya-(hold|quiet)$/);
+	my @with = $s->{conference} ? () : @{$s->{with}};    # a conference stays where it is
+	my $phone = [$s->{avaya}, 'avaya-line', $n];
+	print "to line $n from line $s->{now}\n";
+	if (@with && $s->{now} !~ /^[1-3]$/) { print "all lines are taken, so the call can't be put on hold\n"; }
+	elsif (@with == 1) { move([$with[0], 'avaya-park', $s->{now}], $phone); }
+	elsif (@with) {    # a conference made with the first call's Conference button
+		my $room = int(time * 10);
+		set_global("AVAYA_ROOM$s->{now}", $room);
+		move($phone);
+		move_all(map { [$_, 'avaya-room', $room] } @with);
+	}
+	else { move($phone); }
+}
+
+sub join_lines {    # Conference with more than one call: everyone comes together on the line in use
+	my $s = off_hold(look_at_lines());
+	my $now = $s->{now};
+	return if !$s->{avaya} || $s->{ringing} || $now !~ /^[1-3]$/;
+	my @others = grep { $_ != $now && ($s->{LINE}{$_} || $s->{ROOM}{$_}) } 1 .. 3;
+	return if !@others;
+	print "conference of the lines $now @others\n";
+	my $room = $s->{ROOM}{$now} // int(time * 10);
+	set_global("AVAYA_ROOM$now", $room);
+	my @come;
+	push @come, [$s->{avaya}, 'avaya-line', $now] if !$s->{conference} || $s->{place} eq 'avaya-quiet';
+	push @come, map { [$_, 'avaya-room', $room] } @{$s->{with}} if !$s->{conference};
+	for my $n (@others) {
+		push @come, map { [$_, 'avaya-room', $room] } $s->{LINE}{$n} // (), @{$s->{in}{$s->{ROOM}{$n} // ''} // []};
+		set_global("AVAYA_LINE$n", 'none'); set_global("AVAYA_ROOM$n", '');
+	}
+	move_all(@come);
+}
+
+sub line_key {    # a feature button with several calls, or in a conference of several lines
+	my $key = $_[0];
+	return join_lines() if $key eq 'C';
+	my $s = look_at_lines();
+	if ($key eq 'D') {    # the same as hanging up, so the calls on other lines stay
+		print "Drop\n";
+		hang_up($s->{avaya}) if $s->{avaya} && !$s->{ringing};
+		return;
+	}
+	return if !$s->{conference};
+	if ($key eq 'A') { move([$s->{avaya}, $s->{place} eq 'avaya-quiet' ? ('avaya-line', $s->{now}) : ('avaya-quiet', 's')]); }
+	else { print "no Transfer in a conference\n"; }
+}
+
+sub hang_up { ami('Action: Hangup', "Channel: $_") for @_; }
+
+sub drop_all {    # everyone on the phone, on hold or in its conferences. Who is still ringing goes on, and so do calls that were transferred.
+	my $s = look_at_lines();
+	my $up = $s->{up};
+	my @who = map { $s->{LINE}{$_} // (), @{$s->{in}{$s->{ROOM}{$_} // ''} // []} } 1 .. 3;
+	if ($s->{avaya} && !$s->{ringing}) {
+		my $bridge = $up->{$s->{avaya}}{BridgeId} // '';
+		my @asking = grep { $bridge ne '' && /^Local/ && ($up->{$_}{BridgeId} // '') eq $bridge } keys %$up;    # Transfer or Conference is calling somebody
+		push @who, @{$s->{with}}, (@asking ? (grep { $up->{$_} } @partner) : ()), @asking, $s->{avaya};
+	}
+	my %once;
+	@who = grep { !$once{$_}++ } @who;
+	print 'Drop all: ', scalar @who, " channels\n";
+	hang_up(@who);
+}
+
+sub set_hold_light {    # the Hold buttons are lit while the call on the phone is on hold
+	my $held = $_[0] ? 1 : 0;
+	return if $hold_lit eq $held;
+	$hold_lit = $held;
+	open my $f, '<', '/etc/gnugk/gnugk.ini' or return;
+	while (<$f>) { lamp(2 * hex($2) + 1, $held, $1) if /^6([01])([0-9a-f]{2})=A$/; }
+}
+
+sub line_buttons {    # [module, button, line]
+	my @b;
+	open my $f, '<', '/etc/gnugk/gnugk.ini' or return;
+	while (<$f>) { push @b, [$1, hex $2, $3] if /^6([01])([0-9a-f]{2})=line ([1-3])$/; }
+	return @b;
+}
+
+sub set_lines {    # lights of the line buttons: steady = the line the phone is on, quick flutter = someone waits there on hold, flashing = ringing
+	my @buttons = line_buttons();
+	my $on = @buttons ? 1 : '';
+	set_global('AVAYA_LINES', $on) if value('AVAYA_LINES') ne $on;
+	my $s = look_at_lines();
+	@partner = @{$s->{with}} if @{$s->{with}};
+	set_hold_light($s->{avaya} && $s->{place} =~ /^avaya-(hold|quiet)$/);
+	return if !$on;
+	my %is;
+	for my $n (1 .. 3) {
+		if ($s->{avaya} && $s->{now} eq $n) { $is{$n} = $s->{ringing} ? 'ring' : 'active'; }    # the Hold button shows if it is on hold
+		elsif ($s->{RING}{$n}) { $is{$n} = 'ring'; }
+		elsif ($s->{LINE}{$n}) { $is{$n} = 'held'; }
+		elsif ($s->{ROOM}{$n}) {
+			if ($s->{in}{$s->{ROOM}{$n}}) { $is{$n} = 'held'; }
+			else { set_global("AVAYA_ROOM$n", ''); }    # everyone has left
+		}
+	}
+	my %kept = map { $_ => 1 } values %{$s->{ROOM} // {}};
+	for my $room (grep { !$kept{$_} } keys %{$s->{in} // {}}) {    # the Avaya has left for good, and one person is alone
+		ami('Action: Hangup', "Channel: $s->{in}{$room}[0]") if @{$s->{in}{$room}} == 1;
+	}
+	my $more = grep { $_ ne $s->{now} && $is{$_} && $is{$_} eq 'held' } 1 .. 3;
+	my $mode = $s->{conference} ? 2 : $s->{avaya} && $more ? 1 : 0;
+	my $line = $s->{avaya} && $s->{now} =~ /^[1-3]$/ && $s->{place} ne 'avaya-quiet' ? $s->{now} : 0;
+	if ("$mode $line" ne $lines) { print {$gk} "avayalines $mode $line\r\n"; $lines = "$mode $line"; }
+	my %code = (ring => '28', held => '2d', active => '2f', '' => '20');
+	for my $b (@buttons) {
+		my ($module, $button, $n) = @$b;
+		my $state = $is{$n} // '';
+		next if ($line_lit{"$module.$button"} // 'unknown') eq $state;
+		$line_lit{"$module.$button"} = $state;
+		printf {$gk} "avayasend a3%02x%s%02x\r\n", 0x80 + $module, $code{$state}, 2 * $button + 1;
+	}
+	# A second caller: a short ring, and who it is in the top line. With the call on hold it keeps ringing.
+	my ($new) = grep { $s->{RING}{$_} && $s->{avaya} } 1 .. 3;
+	if ($new && !$s->{ringing}) {
+		my $who = $s->{up}{$s->{RING}{$new}};
+		if (!$ring_on) {
+			print "second call, on line $new\n";
+			show_on_top("Line $new: " . join ' ', grep { $_ ne '' && $_ ne '<unknown>' } map { $who->{$_} // '' } qw(CallerIDName CallerIDNum));
+		}
+		if (!$ring_on || ($s->{place} =~ /^avaya-(hold|quiet)$/ && time >= $ring_on)) {
+			print {$gk} "avayasend 4b\r\n";
+			($ring_off, $ring_on) = (time + 1.2, time + 4);
+		}
+	}
+	else { $ring_on = 0; }
+}
+
+sub show_on_top {    # a text in the phone's top line, without waiting for it
+	my $text = $_[0];
+	my $pid = fork // return;
+	return if $pid;
+	$SIG{CHLD} = 'DEFAULT';
+	close $_ for grep { defined } $gk, $ast;
+	exec '/usr/local/bin/avaya-push', '--top', $text or POSIX::_exit(1);
+}
+
+sub numbers_on_calls {    # who the Avaya is talking to, calling, or called by
+	my (%numbers, $hold);
+	my @channels = actions('CoreShowChannels', 'CoreShowChannelsComplete');
+	my %up = map { $_->{Channel} => $_ } @channels;
+	my $now = grep { /^Local\/\*1\*1\*\@avaya-transfer/ } keys %up;
+	print {$gk} "avayaback\r\n" if $third && !$now;    # joined, or the third one was busy or gone: Conference starts anew
+	$third = $now;
+	my $avaya = the_phone(\%up);
+	my $bridge = $avaya ? $up{$avaya}{BridgeId} // '' : '';
+	my @with = grep { $bridge ne '' && /^PJSIP/ && ($up{$_}{BridgeId} // '') eq $bridge } keys %up;    # who hears the Avaya
+	delete @answered{grep { !$up{$_} } keys %answered};
+	delete @dialled{grep { !$up{$_} } keys %dialled};
+	$answered{$avaya} //= $with[0] if @with == 1;
+	my %by_line = map { $_ => 1 } grep { ($up{$_}{Context} // '') =~ /^avaya-(park|room)$/ } keys %up;    # on hold or in a conference on one of the 3 lines
+	$by_line{$_} = 1 for grep { $avaya && ($up{$avaya}{Context} // '') eq 'avaya-line' } @with;
+	$numbers{$_} = 1 for grep { /^\+?[0-9*]+$/ } map { $dialled{$_} // $up{$_}{CallerIDNum} // '' } keys %by_line;
+	for my $ch (@channels) {
+		my $data = $ch->{ApplicationData} // '';
+		$hold = 1 if ($ch->{Context} // '') eq 'avaya-hold';
+		if ($data =~ m{^PJSIP/([0-9*]+)\@freepbx}) {    # in a conference this stays after that person has left
+			my $who = $answered{$ch->{Channel}};
+			$dialled{$who} = $1 if $who;
+			$numbers{$1} = 1 if !$who || $up{$who};
+		}
+		elsif (($ch->{Context} // '') eq 'from-freepbx' && $data =~ /^OOH323/) { $numbers{$ch->{CallerIDNum} // ''} = 1; }
+	}
+	if (@with > 1 || (@with && $with[0] ne ($answered{$avaya} // ''))) { $numbers{$_} = 1 for grep { /^\+?[0-9*]+$/ } map { $up{$_}{CallerIDNum} // '' } @with; }    # a conference: Asterisk dialled the others separately
+	return ($hold && !%numbers) ? undef : join ' ', sort keys %numbers;    # on hold Asterisk does something else for a while
+}
+
+sub same_number {    # outside numbers can come with or without the country code
+	my ($p, $q) = map { s/^\+//r } @_;
+	return $p eq $q || (length $p >= 7 && length $q >= 7 && ($p =~ /\Q$q\E$/ || $q =~ /\Q$p\E$/));
+}
+
+sub set_call_lights {    # SBM24 buttons that call a number are lit while a call with it is up
+	my $now = numbers_on_calls() // $calls;
+	return if $now eq $calls && !($now ne '' && !%lit);
+	$calls = $now;
+	my %want;
+	if ($now ne '') {
+		open my $f, '<', '/etc/gnugk/gnugk.ini' or return;
+		while (<$f>) {
+			next unless /^61([0-9a-f]{2})=dial ([0-9*]+)$/;
+			my ($button, $number) = (hex $1, $2);
+			$want{$button} = 1 if grep { same_number($_, $number) } split / /, $now;
+		}
+	}
+	lamp(2 * $_ + 1, 0, 1) for grep { !$want{$_} } keys %lit;
+	lamp(2 * $_ + 1, 1, 1) for grep { !$lit{$_} } keys %want;
+	%lit = %want;
+}
+
+sub buttons {    # from the list the web page writes: the buttons of each switch as [module, button], where 0 is the phone and 1 the SBM24, the number calls are forwarded to, and the seconds before
+	my (%b, $to, $after);
+	open my $f, '<', '/etc/gnugk/gnugk.ini' or return ({}, '', '');
+	while (<$f>) {
+		push @{$b{$3}}, [$1, hex $2] if /^6([01])([0-9a-f]{2})=(dnd|forward all|forward busy)$/;
+		$to = $1 if /^# forward to ([0-9*]+)$/;
+		$after = $1 if /^# forward after ([0-9]+)$/;
+	}
+	return (\%b, $to // '', $after // '');
+}
+
+sub set_lights {
+	my ($button, $to, $after) = buttons();
+	my $voicemail = value("DEVICE_STATE(MWI:$c{EXT}\@freepbx)") eq 'INUSE' ? 1 : 0;
+	my %on = map { $_ => is_on($_) } keys %switch;
+	for (grep { /^forward/ && $on{$_} && !$button->{$_} } keys %on) { set_switch($_, 0); $on{$_} = 0; }    # not on the phone, so nobody could turn it off
+	if ($on{'forward all'} && $on{'forward busy'}) { set_switch('forward busy', 0); $on{'forward busy'} = 0; }    # both on, from before 1.8
+	my $new = "voicemail $voicemail, " . join(', ', map { "$_ $on{$_}" } sort keys %on) . ", forward to $to";
+	# Asterisk forgets these when it restarts
+	ami('Action: Setvar', 'Variable: AVAYA_FORWARD_AFTER', "Value: $after") if value('AVAYA_FORWARD_AFTER') ne $after;
+	my $was = value('AVAYA_FORWARD_TO');
+	if ($was ne $to) {
+		ami('Action: Setvar', 'Variable: AVAYA_FORWARD_TO', "Value: $to");
+		if ($to eq '') { set_switch($_, 0) for grep { /^forward/ } keys %switch; }    # number removed on the web page
+	}
+	return if $new eq $lights && time - $told < $repeat;
+	print "$new\n" if $new ne $lights;
+	($lights, $told) = ($new, time);
+	lamp(0x0d, $voicemail);
+	for my $name (keys %$button) { lamp(2 * $_->[1] + 1, $on{$name}, $_->[0]) for @{$button->{$name}}; }    # the green light of each
+}
+
+while (1) {
+	eval {
+		connect_all();
+		my ($sel, $buf, $next) = (IO::Select->new($gk), '', 0);
+		my ($waiting, $name, $asked, $due) = ('', '', 0, 0);    # a button was pressed that calls this number, and the line isn't open yet
+		my $look = 0;
+		while (1) {
+			if (time >= $next) { set_lights(); $next = time + $poll; }
+			if ($waiting ne '' && time >= $due) {
+				if (!$asked) { print {$gk} "avayaopen\r\n"; ($asked, $due) = (1, time + 2.5); }    # does nothing when the line is open by now
+				else {    # it stayed closed: ring the phone instead
+					print "the line did not open for $waiting\n";
+					call_phone($waiting, $name) if !busy();
+					$waiting = '';
+				}
+			}
+			if (time >= $look) { set_lines(); set_call_lights(); $look = time + 1; }
+			if ($ring_off && time >= $ring_off) { print {$gk} "avayasend 40\r\n"; $ring_off = 0; }
+			next unless $sel->can_read($waiting eq '' && !$ring_off ? 1 : 0.2);
+			sysread($gk, $buf, 4096, length $buf) or die "gatekeeper closed the connection\n";
+			while ($buf =~ s/^(.*?)\r?\n//) {
+				my $line = $1; $line =~ s/\0//g;
+				if ($line =~ /^AvayaConnected\|/) { ($told, $next, $look) = (0, 0, 0); %lit = %line_lit = (); $lines = $hold_lit = ''; }
+				elsif ($line eq 'AvayaSwitch|drop all') { drop_all(); $look = time + 0.3; }
+				elsif ($line eq 'AvayaHeld') { $held_at = time; $look = time + 0.2; }
+				elsif ($line =~ /^AvayaSwitch\|(.+)$/ && $switch{$1}) {
+					press($1);
+					$next = 0;
+				}
+				elsif ($line =~ /^Avaya(Ring|Dial)\|([0-9*]+)$/) { ($waiting, $name, $asked, $due) = ($2, $1 eq 'Ring' ? 'Voicemail' : 'Pick up', 0, time + 0.5); }
+				elsif ($line =~ /^AvayaLine\|([1-3])$/) { to_line($1); $look = time + 0.3; }
+				elsif ($line =~ /^AvayaKey\|([A-D])$/) { line_key($1); $look = time + 0.3; }
+				elsif ($line =~ /^AvayaOpened$/) { $waiting = ''; }    # the gatekeeper dials it
+			}
+		}
+	};
+	print "waiting: $@" if $@;
+	close $_ for grep { defined } $gk, $ast;
+	sleep 5;
+}

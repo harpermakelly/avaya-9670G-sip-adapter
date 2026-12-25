@@ -1,0 +1,689 @@
+#!/usr/bin/python3
+"""Web page for the buttons of the Avaya. Also used by install.sh: --init creates the button list, --write puts it in gnugk.ini
+and the picture where the phone fetches it."""
+import base64
+import datetime
+import hashlib
+import hmac
+import html
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+STORE = "/etc/avaya-adapter/buttons.json"
+PASSWORD = "/etc/avaya-adapter/web-password"
+INI = "/etc/gnugk/gnugk.ini"
+HELPER = "/etc/avaya-helper.conf"
+PORT = 8043
+FIRST_BUTTON = 8  # 7 is the line
+FEATURES = [("Hold", "A"), ("Transfer", "B"), ("Conference", "C"), ("Drop", "D"), ("Drop all", "drop all"), ("DND", "dnd"), ("Redial", "dial *0*0*")]
+# These go in the menu of the phone's own Forward button. The numbers are Avaya's types for them.
+FORWARDS = [("Forward all", "forward all", 74), ("Fwd busy/late", "forward busy", 84)]
+LINES = [(f"Line {n}", f"line {n}") for n in (1, 2, 3)]  # several calls at once, avaya-helper moves them
+LATER = ["Line 1", "Line 2", "Line 3", "Drop all"]  # buttons that older versions don't have
+OFF_AT_FIRST = ["Redial", "Drop all"]  # the phone has its own, this one is for when that one gets the number wrong
+LATE = 12  # seconds to ring here before "Fwd busy/late" sends a call on
+MAX_BUTTONS = 15
+MAX_ROWS = 23  # with the other buttons, the gatekeeper stops at number 30
+MODULE_BUTTONS = 24  # on the SBM24, which the phone knows as module 1
+MODULE_HALF = 12  # its screen is split in two
+CALL = "Call"  # what a module button does unless it is one of the features
+# Avaya's type for the module's buttons: a line, like the phone's own ones here. What a button does is up to the adapter.
+MODULE_TYPE = 6
+MODULE_ACTIONS = {**dict(FEATURES), **dict(LINES), **{label: action for label, action, _ in FORWARDS}}
+GATEKEEPER_LOG = "/var/log/gnugk/gnugk.log"
+MAX_LOGINS = 6  # in a row, more means the phone does not accept its buttons
+LABEL = re.compile(r"[A-Za-z0-9 .,'&+()/_-]{1,13}")
+NUMBER = re.compile(r"[0-9*]{1,20}")
+DIALLED = re.compile(NUMBER.pattern + "#?")  # a speed dial, "#" only ends dialling so it isn't sent
+MAX_BODY = 64 * 1024
+PICTURE, PICTURE_SETTINGS = "/etc/avaya-adapter/picture.jpg", "/etc/avaya-adapter/picture.json"
+PHONE_FILES, PHONE_SETTINGS = "/srv/avaya", "46xxsettings.txt"
+PHONE_LOG = "/var/log/nginx/avaya-http.log"
+PICTURE_SIZE = (640, 480)  # the whole screen of a 9670G
+MAX_PICTURE = 1 << 20
+PICTURE_START = "## Picture, from the buttons page\n"
+IDLE = 5  # minutes
+
+
+def check(data):
+    """Returns a clean copy, or raises ValueError with a message for the page."""
+    features = [name for name, _ in FEATURES if name in data["features"]]
+    voicemail = data["voicemail"].strip()
+    if not NUMBER.fullmatch(voicemail):
+        raise ValueError("The voicemail number can only have digits and *.")
+    forward = re.sub(r"[\s().-]", "", data.get("forward", ""))
+    if forward and not NUMBER.fullmatch(forward):
+        raise ValueError("The number to forward to can only have digits and *.")
+    if forward and forward == own_extension():
+        raise ValueError("Calls can't be forwarded to the Avaya itself.")
+    late = str(data.get("late", LATE)).strip()
+    if not late.isdecimal() or not 3 <= int(late) <= 55:
+        raise ValueError("The seconds to ring must be a number from 3 to 55.")
+    buttons = []
+    for b in data["buttons"]:
+        label, number = " ".join(b["label"].split()), re.sub(r"[\s().-]", "", b["number"])
+        if not label and not number:
+            continue
+        if not LABEL.fullmatch(label):
+            raise ValueError(f"The name “{label}” must be 1 to 13 plain letters, digits or spaces.")
+        if not DIALLED.fullmatch(number):
+            raise ValueError(f"The number for “{label}” can only have digits and *, and # at the end.")
+        buttons.append({"label": label, "number": number})
+    if len(buttons) > MAX_BUTTONS:
+        raise ValueError(f"The phone can have at most {MAX_BUTTONS} speed dials.")
+    lines = "yes" if data.get("lines", "yes") == "yes" else "no"
+    menu = "yes" if data.get("menu", "yes") == "yes" else "no"
+    too_many = len(features) + len(buttons) + len(LINES) * (lines == "yes") + len(FORWARDS) * (menu == "yes") - MAX_ROWS
+    if too_many > 0:
+        raise ValueError(f"That is {too_many} more than the phone has room for. Remove speed dials, or untick call buttons.")
+    module, used = [], set()
+    for b in data.get("module", []):
+        slot, does = int(b["slot"]), b["does"]
+        label, number = " ".join(b["label"].split()), re.sub(r"[\s().-]", "", b["number"])
+        if does == CALL and not label and not number:
+            continue
+        if slot in used or not 1 <= slot <= MODULE_BUTTONS or (does != CALL and does not in MODULE_ACTIONS):
+            raise ValueError("The SBM24 buttons could not be read. Load the page again.")
+        used.add(slot)
+        if does != CALL:
+            label, number = label or does, ""
+        if not LABEL.fullmatch(label):
+            raise ValueError(f"SBM24 button {slot}: the name must be 1 to 13 plain letters, digits or spaces.")
+        if does == CALL and not DIALLED.fullmatch(number):
+            raise ValueError(f"SBM24 button {slot}: the number can only have digits and *, and # at the end.")
+        module.append({"slot": slot, "label": label, "does": does, "number": number})
+    return {"features": features, "voicemail": voicemail, "forward": forward, "late": int(late), "menu": menu, "lines": lines, "buttons": buttons, "module": module,
+            "keys": "yes" if data.get("keys", "yes") == "yes" else "no"}
+
+
+def own_extension():
+    with open(HELPER) as f:
+        return re.search(r"^EXT=(.*)$", f.read(), re.M).group(1)
+
+
+def load():
+    with open(STORE) as f:
+        data = json.load(f)
+    later = data.pop("later", {})
+    order = [name for name, _ in FEATURES]
+    data["features"] = sorted(data["features"] + later.get("features", []), key=order.index)
+    data["module"] = sorted(data.get("module", []) + later.get("module", []), key=lambda b: b["slot"])
+    return data
+
+
+def store(data):
+    """Versions before 2.21 and 2.22 stop at a button they don't know, so those are kept apart, and stepping back works."""
+    known = lambda name: name not in LATER
+    replace_file(STORE, json.dumps({**data, "features": [n for n in data["features"] if known(n)], "module": [b for b in data.get("module", []) if known(b["does"])],
+        "later": {"features": [n for n in data["features"] if not known(n)], "module": [b for b in data.get("module", []) if not known(b["does"])]}}, indent=1))
+
+
+def replace_file(path, text):
+    """Write a file in one step, with the owner and mode of the old one."""
+    tmp = path + ".new"
+    with open(tmp, "w") as f:
+        f.write(text)
+    if os.path.exists(path):
+        st = os.stat(path)
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.chmod(tmp, st.st_mode & 0o777)
+    os.replace(tmp, path)
+
+
+def write_ini(data):
+    """Returns the labels before and after, the phone only reads those when it logs in."""
+    with open(INI) as f:
+        old = f.read()
+    marker = "\n[AvayaButtonLabels]\n"
+    base, _, tail = old.partition(marker)
+    labels, types, actions = [], [], [f"6203=ring {data['voicemail']}"]
+    codes = dict(FEATURES)
+    rows = (LINES if data.get("lines", "yes") == "yes" else []) + [(name, codes[name]) for name in data["features"]] + [(b["label"], "dial " + b["number"].rstrip("#")) for b in data["buttons"]]
+    rows = [(*r, None) for r in rows]
+    if data.get("menu", "yes") == "yes":
+        rows += FORWARDS
+    actions.append(f"# forward after {data.get('late', LATE)}")
+    if data.get("keys", "yes") != "yes":
+        actions.append("openonkeys=0")
+    if data.get("forward"):
+        actions.append(f"# forward to {data['forward']}")
+    for n, (label, action, kind) in enumerate(rows, FIRST_BUTTON):
+        if kind:
+            types.append(f"{n}={kind}")
+        labels.append(f"{n}={label}")
+        actions.append(f"60{n:02x}={action}")
+    module = data.get("module", [])
+    for b in module:
+        actions.append(f"61{b['slot']:02x}=" + ("dial " + b["number"].rstrip("#") if b["does"] == CALL else MODULE_ACTIONS[b["does"]]))
+    module_labels = ["", "[AvayaModuleLabels]", *(f"1.{b['slot']}={b['label']}" for b in module),
+                     "", "[AvayaModuleTypes]", *(f"1.{b['slot']}={MODULE_TYPE}" for b in module)] if module else []
+    new_labels = "\n".join([*labels, "", "[AvayaButtonTypes]", *types, *module_labels]) + "\n"
+    replace_file(INI, base + marker + new_labels + "\n[AvayaButtons]\n" + "\n".join(actions) + "\n")
+    return tail.partition("\n[AvayaButtons]\n")[0].strip(), new_labels.strip()
+
+
+def run(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
+
+
+def reload_gatekeeper():
+    with open(INI) as f:
+        ip = re.search(r"^Home=(.+)$", f.read(), re.M).group(1).strip()
+    with socket.create_connection((ip, 7000), 5, (ip, 0)) as s:
+        time.sleep(0.3)
+        s.sendall(b"reload\r\n")
+        time.sleep(0.5)
+        s.sendall(b"quit\r\n")
+
+
+def check_jpeg(data):
+    """The phone only takes plain JPEG files of the right size."""
+    size, pos = None, 2
+    while data[:2] == b"\xff\xd8" and data[pos:pos + 1] == b"\xff" and pos + 9 < len(data):
+        kind = data[pos + 1]
+        if kind == 0xC0:
+            size = int.from_bytes(data[pos + 7:pos + 9], "big"), int.from_bytes(data[pos + 5:pos + 7], "big")
+        if kind == 0xDA:
+            break
+        pos += 2 + int.from_bytes(data[pos + 2:pos + 4], "big")
+    if size != PICTURE_SIZE:
+        raise ValueError("The picture must be a plain JPEG of {} x {}.".format(*PICTURE_SIZE))
+
+
+def picture_settings():
+    """None if there never was a picture."""
+    try:
+        with open(PICTURE_SETTINGS) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def save_picture(data, minutes, behind, dark):
+    """Without data the picture stays the same and only the settings change."""
+    old = picture_settings() or {}
+    if not minutes.isdecimal() or not 1 <= int(minutes) <= 999:
+        raise ValueError("The minutes must be a number from 1 to 999.")
+    if dark and (not dark.isdecimal() or not int(minutes) < int(dark) <= 999):
+        raise ValueError("The screens can only go dark after the picture has shown. Use a higher number, or leave it empty for never.")
+    if data:
+        check_jpeg(data)
+        with open(PICTURE + ".new", "wb") as f:
+            f.write(data)
+        os.replace(PICTURE + ".new", PICTURE)
+        # A new name each time, so the phone can't mistake it for one it already has
+        name = hashlib.sha256(data).hexdigest()[:8]
+    else:
+        name = old.get("name")
+        if not name:
+            raise ValueError("Choose a picture first.")
+    replace_file(PICTURE_SETTINGS, json.dumps({"name": name, "minutes": int(minutes), "behind": behind, "dark": int(dark or 0), "saved": int(time.time())}))
+    publish_picture()
+
+
+def remove_picture():
+    if picture_settings():
+        replace_file(PICTURE_SETTINGS, json.dumps({"name": "", "saved": int(time.time())}))
+        publish_picture()
+    if os.path.exists(PICTURE):
+        os.unlink(PICTURE)
+
+
+def publish_picture():
+    """Puts the picture and its settings where the phone looks when it starts."""
+    settings, path = picture_settings(), f"{PHONE_FILES}/{PHONE_SETTINGS}"
+    if not settings or not os.path.exists(path):
+        return
+    with open(path) as f:
+        base = f.read().partition(PICTURE_START)[0]
+    # Turns off the phone's screen and the SBM24's together, the phone has nothing for only one of them
+    base = re.sub(r"^SET BAKLIGHTOFF .*$", f"SET BAKLIGHTOFF {settings.get('dark', 0)}", base, flags=re.M)
+    for f in os.listdir(PHONE_FILES):
+        if re.fullmatch(r"(idle|behind)-[0-9a-f]{8}\.jpg", f):
+            os.unlink(f"{PHONE_FILES}/{f}")
+    name = settings["name"]
+    # The phone remembers settings, so taking the picture away has to be said too
+    lines = ['SET SCREENSAVER ""', "SET SCREENSAVERON 240", 'SET CURRENT_LOGO ""']
+    if name:
+        with open(PICTURE, "rb") as f:
+            data = f.read()
+        for use in ["idle", "behind"] if settings["behind"] else ["idle"]:
+            with open(f"{PHONE_FILES}/{use}-{name}.jpg", "wb") as f:
+                f.write(data)
+                os.fchmod(f.fileno(), 0o644)  # nginx reads it, whatever the umask here is
+        lines = [f"SET SCREENSAVER idle-{name}.jpg", f"SET SCREENSAVERON {settings['minutes']}"]
+        lines += [f"SET LOGOS Picture=behind-{name}.jpg", "SET CURRENT_LOGO Picture"] if settings["behind"] else ['SET CURRENT_LOGO ""']
+    replace_file(path, base + PICTURE_START + "\n".join(lines) + "\n")
+
+
+def picture_status():
+    """What the phone has fetched since the last change."""
+    settings = picture_settings()
+    if not settings:
+        return "No picture yet."
+    fetched = {}
+    try:
+        with open(PHONE_LOG, errors="replace") as f:
+            for line in f:
+                m = re.search(r'\[([^]]+)\] "GET /+(\S+) [^"]*" (\d+)', line)
+                if not m:
+                    continue
+                at = datetime.datetime.strptime(m[1], "%d/%b/%Y:%H:%M:%S %z")
+                if at.timestamp() >= settings["saved"] and m[3] in ("200", "304"):
+                    fetched[m[2]] = at.astimezone().strftime("%H:%M")
+    except FileNotFoundError:
+        pass
+    read = fetched.get(PHONE_SETTINGS)
+    if not settings["name"]:
+        return f"No picture. The phone knows since {read}." if read else "The picture is removed. Restart the phone to put the plain screen back."
+    if not read:
+        return "Saved. Restart the phone to put it there."
+    idle, behind = (fetched.get(f"{use}-{settings['name']}.jpg") for use in ("idle", "behind"))
+    text = f"The phone fetched the picture for when it is idle at {idle}." if idle else f"The phone read its settings at {read}, but has not asked for the picture for when it is idle."
+    if settings["behind"]:
+        text += f" It fetched the one for behind the buttons at {behind}." if behind else " It has not asked for the one for behind the buttons."
+    return text
+
+
+REFUSED = "The phone refused the new SBM24 buttons, so it has the buttons from before again. What you typed is still here. Change it and save to try again."
+
+
+class Applier(threading.Thread):
+    """Puts changes on the phone. New names need a new login, which waits until nobody is on a call."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.lock, self.wake = threading.Lock(), threading.Event()
+        self.restart, self.status = False, "The phone has these buttons."
+        self.refused = None  # what the phone did not accept, still shown on the page
+        self.last_good = None  # the buttons before the ones for the SBM24 were changed
+
+    def save(self, data):
+        with self.lock:
+            self.refused, old = None, load()
+            if data["module"] and data["module"] != old.get("module", []):
+                self.last_good = self.last_good or old
+            store(data)
+            before, after = write_ini(data)
+            self.restart = self.restart or before != after
+            self.status = "Saving…"
+        self.wake.set()
+
+    def run(self):
+        while True:
+            self.wake.wait()
+            self.wake.clear()
+            try:
+                self.apply()
+            except Exception as e:
+                print("could not apply:", e, flush=True)
+                self.status = "Saved, but not on the phone yet. Trying again."
+                time.sleep(5)
+                self.wake.set()
+
+    def apply(self):
+        reload_gatekeeper()
+        while self.restart:
+            if re.search(r"^[1-9]\d* active channel", run("asterisk", "-rx", "core show channels count"), re.M):
+                self.status = "Saved. The new names go to the phone when the current call ends."
+                time.sleep(3)
+                continue
+            self.status = "Saved. The phone is logging in again, which takes about a minute."
+            with self.lock:
+                self.restart, before = False, self.last_good
+                self.last_good = None
+            start = self.log_in_again()
+            if not before:
+                time.sleep(45)
+            elif not self.accepted(start):
+                with self.lock:
+                    if self.restart:  # changed again meanwhile, so try that first
+                        self.last_good = self.last_good or before
+                        continue
+                    self.refused = load()
+                    store(before)
+                    write_ini(before)
+                self.log_in_again()
+                self.status = REFUSED
+                return
+        self.status = "The phone has these buttons."
+
+    @staticmethod
+    def log_in_again():
+        """Returns where the gatekeeper's log starts for this."""
+        run("systemctl", "stop", "gnugk")
+        start = os.path.getsize(GATEKEEPER_LOG)
+        run("systemctl", "start", "gnugk")
+        time.sleep(2)
+        run("systemctl", "restart", "asterisk")
+        return start
+
+    @staticmethod
+    def accepted(start, wait=100, settle=15, least=20):
+        """False if the phone logs in over and over. A phone that is off counts as fine."""
+        with open(INI) as f:
+            own = re.search(r"^Home=(.+)$", f.read(), re.M).group(1).strip() + ":"
+        begin, connected_at, logins_then = time.time(), None, 0
+        end = begin + wait
+        while time.time() < end:
+            time.sleep(2)
+            with open(GATEKEEPER_LOG, "rb") as f:
+                if os.path.getsize(GATEKEEPER_LOG) >= start:
+                    f.seek(start)
+                lines = f.read().decode("utf-8", "replace").splitlines()
+            logins = sum("RRQ Received" in line and own not in line for line in lines)
+            if logins > MAX_LOGINS and time.time() - begin >= least:  # it can still be busy with the buttons before
+                return False
+            if connected_at is None:
+                if any("has signaling connection" in line for line in lines):
+                    connected_at, logins_then = time.time(), logins
+            elif time.time() - connected_at >= settle:
+                if logins <= logins_then + 1:
+                    return True
+                connected_at, logins_then = time.time(), logins
+        return logins <= 2
+
+
+STYLE = """
+:root{color-scheme:light dark;--bg:light-dark(#f4f5f3,#161a19);--panel:light-dark(#fff,#1f2524);--ink:light-dark(#1b2322,#e6ebe9);
+--soft:light-dark(#5b6765,#9aa7a4);--line:light-dark(#d9dedb,#35403d);--accent:light-dark(#0b6b5d,#5cc9b5);--on:light-dark(#fff,#0c1f1b);--bad:light-dark(#b3261e,#ff9c93)}
+a{color:var(--accent)}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+html{scroll-padding-top:calc(var(--head,80px) + 12px)}[hidden]{display:none!important}
+header{position:sticky;top:0;z-index:2;background:var(--panel);border-bottom:1px solid var(--line)}
+.bar{max-width:920px;margin:0 auto;padding:12px 16px;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}.bar h1{margin:0 auto 0 0}.bar p{flex-basis:100%;margin:0;font-size:14px}
+.page{max-width:920px;margin:0 auto;padding:20px 16px 60vh;display:grid;grid-template-columns:190px minmax(0,1fr);gap:28px;align-items:start}
+nav{position:sticky;top:calc(var(--head,80px) + 20px);display:flex;flex-direction:column}nav a{padding:7px 10px;border-radius:6px;color:var(--ink);text-decoration:none}nav a:hover{background:var(--panel)}
+nav a[aria-current]{background:var(--panel);color:var(--accent);font-weight:600}nav a.out{margin-top:12px;color:var(--accent)}
+@media(max-width:720px){.page{grid-template-columns:minmax(0,1fr);gap:16px}nav{position:static;flex-direction:row;flex-wrap:wrap;gap:4px}nav a{padding:5px 9px;border:1px solid var(--line)}nav a.out{margin:0}}
+h1{font-size:20px}h2{font-size:15px;margin:22px 0 8px}
+p{margin:0 0 12px}.soft{color:var(--soft)}.bad{color:var(--bad)}
+input,button{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);min-width:0}
+button{cursor:pointer}button.main{background:var(--accent);border-color:var(--accent);color:var(--on);padding:8px 18px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.row{display:grid;grid-template-columns:28px 1fr 1fr auto;gap:8px;margin-bottom:8px}.head{color:var(--soft);font-size:13px;margin-bottom:2px}
+details{border:1px solid var(--line);border-radius:8px;background:var(--panel);margin-bottom:12px;padding:0 16px}details[open]{padding-bottom:16px}details input,details select,details button:not(.main){background:var(--bg)!important}
+summary{font-size:16px;font-weight:600;cursor:pointer;margin:0 -16px;padding:13px 16px;border-radius:8px;list-style:none;display:flex;justify-content:space-between;align-items:center}summary::-webkit-details-marker{display:none}
+summary::after{content:"";width:8px;height:8px;border:solid var(--soft);border-width:0 2px 2px 0;transform:rotate(45deg);margin:-4px 4px 0 12px;flex:none}details[open]>summary::after{transform:rotate(225deg);margin-top:4px}summary:hover{color:var(--accent)}
+textarea{width:100%;font:inherit;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+.mod{display:grid;grid-template-columns:28px 1.6em 1fr 1fr 1fr;gap:8px;margin-bottom:8px;align-items:center}.mod select,#texttitle{font:inherit;padding:7px 6px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);min-width:0}
+canvas{display:block;width:100%;max-width:480px;aspect-ratio:4/3;background:#000;border:1px solid var(--line);border-radius:6px;touch-action:none;cursor:grab;margin:12px 0}
+.tools{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;margin-bottom:12px}.tools label{display:flex;gap:8px;align-items:center}input[type=range]{padding:0}input[type=color]{padding:2px;width:44px;height:34px}
+.grip{cursor:grab;touch-action:none;padding:7px 0;border-color:transparent;color:var(--soft);line-height:1.4}.held{opacity:.75;position:relative;z-index:1}.held .grip{cursor:grabbing}
+.split{display:flex;align-items:center;gap:12px;margin:4px 0 10px;font-size:13px;font-weight:600;color:var(--accent)}.split::after{content:"";flex:1;border-top:2px solid var(--accent)}.mod+.split{margin-top:22px}.mod.head+.split{margin-top:4px}
+.checks{display:flex;flex-wrap:wrap;gap:8px 20px}.checks input{margin-right:6px}.end{margin-top:28px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+"""
+SCRIPT = """
+document.getElementById('versions').href='http://'+location.hostname+':8044/';
+const list=document.getElementById('list'),row=document.getElementById('row');
+document.getElementById('add').onclick=()=>{list.append(row.content.cloneNode(true));list.lastElementChild.querySelector('input').focus()};
+list.onclick=e=>{const b=e.target.closest('button');if(!b)return;const r=b.closest('.row');
+ if(b.dataset.do==='remove')r.remove()};
+for(const s of document.querySelectorAll('.mod select')){const n=s.parentElement.querySelector('[name=mnumber]'),f=()=>{n.readOnly=s.value!=='Call';n.style.opacity=n.readOnly?.4:1};s.onchange=f;f()}
+setInterval(async()=>{try{const s=document.getElementById('status'),t=await(await fetch('/status')).text(),bad=t.startsWith('The phone refused');if(bad&&document.querySelector('[role=alert]'))return;s.textContent=t;s.className=bad?'bad':'soft'}catch(e){}},3000);
+const $=id=>document.getElementById(id),head=document.querySelector('header'),form=$('config'),sections=[...document.querySelectorAll('details')],links=[...document.querySelectorAll('nav a[href^="#"]')];
+new ResizeObserver(()=>document.documentElement.style.setProperty('--head',head.offsetHeight+'px')).observe(head);
+let clicked=null;const mark=()=>{const y=head.offsetHeight+40,past=sections.filter(s=>s.getBoundingClientRect().top<y),now=clicked||(past.length?past[past.length-1]:sections[0]);for(const a of links)a.toggleAttribute('aria-current',a.hash==='#'+now.id)};
+const show=s=>{s.open=true;document.documentElement.style.setProperty('--head',head.offsetHeight+'px');s.scrollIntoView();clicked=s;mark()};
+for(const a of links)a.onclick=e=>{e.preventDefault();show($(a.hash.slice(1)))};
+addEventListener('wheel',()=>{clicked=null},{passive:true});addEventListener('touchmove',()=>{clicked=null},{passive:true});addEventListener('scroll',mark,{passive:true});
+let unsaved=false,picnew=false;const touch=()=>{unsaved=true;$('unsaved').hidden=false};form.addEventListener('input',touch);form.addEventListener('click',e=>{if(e.target.closest('button:not(.grip)'))touch()});
+// The speed dials are a list, so the others make room. The SBM24 has fixed places: the buttons from the new place on move one along, up to the first empty place or the one that was left.
+let held=null;const places=row=>[...row.parentElement.querySelectorAll('.mod:not(.head)')],part=r=>['mlabel','mdoes','mnumber'].map(n=>r.querySelector(`[name=${n}]`)),empty=r=>{const [l,d,n]=part(r);return d.value==='Call'&&!l.value.trim()&&!n.value.trim()};
+const along=(row,over)=>{const all=places(row),from=all.indexOf(row),step=Math.sign(from-all.indexOf(over)),r=[];for(let i=all.indexOf(over);i!==from&&!empty(all[i]);i+=step)r.push([all[i],all[i+step]]);return r};
+const put=(row,over)=>{const mine=part(row).map(p=>p.value),moves=along(row,over),write=(r,v)=>{part(r).forEach((p,i)=>{p.value=v[i]});r.querySelector('select').onchange()};
+ write(row,['','Call','']);for(const [r,to] of moves.reverse())write(to,part(r).map(p=>p.value));write(over,mine);over.querySelector('.grip').focus();touch()};
+const drop=save=>{if(!held)return;const {row,over}=held;clearInterval(held.timer);held=null;row.classList.remove('held');for(const r of row.matches('.mod')?places(row):[row])r.style.transform='';if(over){if(save)put(row,over)}};
+const pull=()=>{const {row,y}=held;if(row.matches('.mod')){const all=places(row),base=row.parentElement.getBoundingClientRect().top-row.parentElement.offsetTop,now=all.find(r=>{const t=base+r.offsetTop;return r!==row&&y>=t&&y<=t+r.offsetHeight});
+  if(now!==held.over){for(const r of all)r.style.transform='';held.over=now;if(now)for(const [r,to] of along(row,now))r.style.transform=`translateY(${to.offsetTop-r.offsetTop}px)`}
+  row.style.transform=`translateY(${y-held.from+scrollY-held.scroll}px)`;return}
+ const mid=r=>{const b=r.getBoundingClientRect();return(b.top+b.bottom)/2};let o;while((o=row.nextElementSibling)&&y>mid(o)){row.before(o);touch()}while((o=row.previousElementSibling)&&y<mid(o)){row.after(o);touch()}};
+form.addEventListener('pointerdown',e=>{const g=e.target.closest('.grip');if(!g||e.button)return;e.preventDefault();drop();g.focus();g.setPointerCapture(e.pointerId);const row=g.parentElement;row.classList.add('held');
+ held={row,y:e.clientY,from:e.clientY,scroll:scrollY,over:null,timer:setInterval(()=>{const d=held.y<head.offsetHeight+50?-9:held.y>innerHeight-50?9:0;if(d){scrollBy(0,d);pull()}},16)}});
+form.addEventListener('pointermove',e=>{if(held){held.y=e.clientY;pull()}});form.addEventListener('pointerup',()=>drop(true));form.addEventListener('pointercancel',()=>drop());
+form.addEventListener('keydown',e=>{const g=e.target.closest('.grip');if(!g||!['ArrowUp','ArrowDown'].includes(e.key))return;e.preventDefault();const row=g.parentElement,up=e.key==='ArrowUp',mods=row.matches('.mod')?places(row):null,o=mods?mods[mods.indexOf(row)+(up?-1:1)]:up?row.previousElementSibling:row.nextElementSibling;if(!o||!o.querySelector('.grip'))return;
+ if(row.matches('.mod'))put(row,o);else{up?row.after(o):row.before(o);touch()}});
+if(document.querySelector('[role=alert]'))touch();
+try{const was=JSON.parse(sessionStorage.getItem('was'));sessionStorage.removeItem('was');if(was){for(const s of sections)s.open=s.open||was.open.includes(s.id);scrollTo(0,was.y)}}catch(_){}mark();
+form.onsubmit=async e=>{e.preventDefault();if($('save').disabled)return;$('save').disabled=true;if(picnew&&!await savepicture()){$('save').disabled=false;show($('picture'));return}
+ try{sessionStorage.setItem('was',JSON.stringify({open:sections.filter(s=>s.open).map(s=>s.id),y:scrollY}))}catch(_){}unsaved=false;form.submit()};
+addEventListener('pageshow',()=>{$('save').disabled=false});addEventListener('beforeunload',e=>{if(unsaved)e.preventDefault()});
+const cv=$('canvas'),cx=cv.getContext('2d'),note=$('picnote'),W=cv.width,H=cv.height;let img=null,x=0,y=0,changed=false,drag=null;
+const least=()=>Math.min(W/img.width,H/img.height),most=()=>Math.max(W/img.width,H/img.height),scale=()=>least()*Math.pow(4*most()/least(),$('zoom').value/1000);
+const draw=()=>{cx.fillStyle=$('fill').value;cx.fillRect(0,0,W,H);if(!img)return;const s=scale(),w=img.width*s,h=img.height*s,lim=(p,a,b)=>a>=b?Math.min(0,Math.max(b-a,p)):Math.min(b-a,Math.max(0,p));
+ x=lim(x,w,W);y=lim(y,h,H);cx.imageSmoothingQuality='high';cx.drawImage(img,x,y,w,h)};
+const zoomTo=(s,px=W/2,py=H/2)=>{const old=scale();$('zoom').value=1000*Math.log(s/least())/Math.log(4*most()/least());const k=scale()/old;x=px-(px-x)*k;y=py-(py-y)*k;changed=true;draw()};
+const place=s=>{zoomTo(s);x=(W-img.width*scale())/2;y=(H-img.height*scale())/2;draw()};
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;const i=new Image();i.src=URL.createObjectURL(f);try{await i.decode();if(!i.width)throw 0}catch(_){note.textContent='This browser can\u2019t read that file as a picture.';note.className='bad';return}
+ img=i;note.textContent='Drag the picture to move it.';note.className='soft';$('adjust').hidden=cv.hidden=false;place(most())};
+$('zoom').oninput=()=>{const s=scale();$('zoom').dataset.was=$('zoom').dataset.was||s;const k=s/$('zoom').dataset.was;x=W/2-(W/2-x)*k;y=H/2-(H/2-y)*k;$('zoom').dataset.was=s;changed=true;draw()};
+$('zoom').onpointerdown=$('zoom').onkeydown=()=>{$('zoom').dataset.was=scale()};
+$('fill').oninput=()=>{changed=!!img;draw()};$('cover').onclick=()=>place(most());$('whole').onclick=()=>place(least());
+cv.onpointerdown=e=>{if(!img)return;cv.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY]};
+cv.onpointermove=e=>{if(!drag)return;const k=W/cv.clientWidth;x+=(e.clientX-drag[0])*k;y+=(e.clientY-drag[1])*k;drag=[e.clientX,e.clientY];changed=true;draw()};cv.onpointerup=cv.onpointercancel=()=>{drag=null};
+cv.onwheel=e=>{if(!img)return;e.preventDefault();const r=cv.getBoundingClientRect(),k=W/r.width;zoomTo(Math.min(4*most(),Math.max(least(),scale()*Math.exp(-e.deltaY/500))),(e.clientX-r.left)*k,(e.clientY-r.top)*k)};
+const send=async(url,body)=>{const r=await fetch(url,{method:'POST',headers:{'X-Avaya':'1'},body}),t=await r.text();note.textContent=t;note.className=r.ok?'soft':'bad';return r.ok};
+for(const i of ['file','zoom','fill','minutes','dark','behind','cover','whole'])for(const w of ['input','click'])$(i).addEventListener(w,()=>{if(w==='input'||i==='cover'||i==='whole'){picnew=true;touch()}});
+cv.addEventListener('pointermove',()=>{if(drag){picnew=true;touch()}});cv.addEventListener('wheel',()=>{if(img){picnew=true;touch()}});
+const savepicture=async()=>{try{const body=img&&changed?await new Promise(d=>cv.toBlob(d,'image/jpeg',.9)):null;
+ if(await send('/picture?minutes='+encodeURIComponent($('minutes').value)+'&dark='+encodeURIComponent($('dark').value)+'&behind='+($('behind').checked?'yes':'no'),body)){changed=picnew=false;$('picremove').hidden=false;return true}}catch(_){note.textContent='The adapter did not answer. Try again.';note.className='bad'}return false};
+$('picremove').onclick=async()=>{try{if(await send('/picture/remove')){img=null;changed=picnew=false;$('file').value='';$('adjust').hidden=cv.hidden=$('picremove').hidden=true}}catch(_){note.textContent='The adapter did not answer. Try again.';note.className='bad'}};
+$('textsend').onclick=async()=>{const n=$('textnote');n.textContent='Sending. This can take half a minute.';$('textsend').disabled=true;try{const r=await fetch('/message?title='+encodeURIComponent($('texttitle').value),{method:'POST',headers:{'X-Avaya':'1'},body:$('text').value});n.textContent=await r.text();n.className=r.ok?'soft':'bad';if(r.ok)$('text').value=''}catch(_){n.textContent='The adapter did not answer. Try again.';n.className='bad'}$('textsend').disabled=false};
+const again=async()=>{try{const r=await fetch('/restart/status'),t=await r.text(),busy=r.headers.get('X-Busy')==='yes';if(t){$('restartnote').textContent=t;$('restartnote').hidden=false}$('restart').disabled=busy;if(busy)setTimeout(again,2000)}catch(_){setTimeout(again,3000)}};
+$('restart').onclick=async()=>{if(!confirm((unsaved?'You have changes that are not saved yet. ':'')+'Restart the phone now? This takes a few minutes and clears its call log.'))return;$('restart').disabled=true;$('restartnote').textContent='Restarting the phone.';$('restartnote').hidden=false;try{await fetch('/restart',{method:'POST',headers:{'X-Avaya':'1'}})}catch(_){}setTimeout(again,1500)};again();
+if(!cv.hidden){const i=new Image();i.onload=()=>cx.drawImage(i,0,0);i.src='/picture.jpg?'+Date.now()}
+setInterval(async()=>{if(changed||picnew||$('picremove').hidden&&!note.dataset.live)return;try{const t=await(await fetch('/picture/status')).text();if(!changed&&note.className!=='bad')note.textContent=t}catch(_){}},4000);
+"""
+GRIP = '<button type="button" class="grip" aria-label="Move: drag, or use the arrow keys" title="Drag to move">⠿</button>'
+ROW = """<div class="row">""" + GRIP + """<input name="label" aria-label="Name" maxlength="13" value="{}"><input name="number" aria-label="Number" inputmode="tel" value="{}">
+<button type="button" data-do="remove">Remove</button></div>"""
+
+MODULE_ROW = """<div class="mod">""" + GRIP + """<span class="soft">{0}</span><input name="mlabel" aria-label="Button {0}: name" maxlength="13" value="{1}"><select name="mdoes" aria-label="Button {0}: what it does">{2}</select>
+<input name="mnumber" aria-label="Button {0}: number" inputmode="tel" value="{3}"></div>"""
+
+
+def module_rows(module):
+    e, rows, by_slot = html.escape, [], {b["slot"]: b for b in module}
+    for slot in range(1, MODULE_BUTTONS + 1):
+        if slot % MODULE_HALF == 1:
+            rows.append(f'<div class="split">{"Top" if slot == 1 else "Bottom"} half of the screen</div>')
+        b = by_slot.get(slot, {"label": "", "does": CALL, "number": ""})
+        options = "".join(f'<option{" selected" if name == b["does"] else ""}>{name}</option>' for name in (CALL, *MODULE_ACTIONS))
+        rows.append(MODULE_ROW.format(slot, e(b["label"]), options, e(b["number"])))
+    return "".join(rows)
+
+
+def picture_section():
+    settings = picture_settings()
+    now = settings if settings and settings["name"] else {"minutes": IDLE, "behind": True}
+    has = "name" in now
+    return f"""<details id="picture"><summary>Picture and dark screens</summary><p class="soft">Fills the screen when nobody uses the phone. A touch or a call brings the buttons back.</p>
+<input type="file" id="file" accept="image/*" aria-label="Choose a picture"><p id="picnote" class="soft" role="status" style="margin-top:12px"{' data-live="1"' if settings else ''}>{html.escape(picture_status())}</p>
+<canvas id="canvas" width="{PICTURE_SIZE[0]}" height="{PICTURE_SIZE[1]}"{'' if has else ' hidden'}></canvas>
+<div id="adjust" hidden><div class="tools"><label>Zoom <input type="range" id="zoom" min="0" max="1000"></label><button type="button" id="cover">Fill the screen</button><button type="button" id="whole">Show all of it</button><label>Edges <input type="color" id="fill" value="#000000"></label></div></div>
+<div class="tools"><label>Show after <input id="minutes" inputmode="numeric" size="3" value="{now['minutes']}"> minutes without use</label></div>
+<div class="tools"><label>Both screens off after <input id="dark" inputmode="numeric" size="3" value="{now.get('dark') or ''}"> minutes (empty is never)</label></div>
+<div class="checks"><label><input type="checkbox" id="behind"{' checked' if now['behind'] else ''}>Also try it behind the buttons. Avaya only describes this for other phones, so it may do nothing.</label></div>
+<div class="end" style="margin-top:16px"><button type="button" id="picremove"{'' if has else ' hidden'}>Remove picture</button><span class="soft">Save it, then restart the phone, which reads this only when it starts.</span></div></details>"""
+
+
+def page(data, status, error=""):
+    e = html.escape
+    checks = "".join(f'<label><input type="checkbox" name="feature" value="{n}"{" checked" if n in data["features"] else ""}>{n}</label>' for n, _ in FEATURES)
+    rows = "".join(ROW.format(e(b["label"]), e(b["number"])) for b in data["buttons"])
+    return f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Avaya buttons</title><style>{STYLE}</style>
+<header><div class="bar"><h1>Avaya buttons</h1><span class="soft" id="unsaved" hidden>Not saved yet</span><button type="button" id="restart">Restart phone</button><button class="main" id="save" form="config">Save</button>
+<p class="soft" id="status" role="status">{e(status)}</p><p id="restartnote" role="status" hidden></p>{f'<p class="bad" role="alert">{e(error)}</p>' if error else ''}</div></header>
+<div class="page"><nav aria-label="Sections"><a href="#dials">Speed dials</a><a href="#sbm24">SBM24 side display</a><a href="#calls">Call buttons</a><a href="#forwarding">Forwarding</a><a href="#dialing">Voicemail and dialing</a><a href="#picture">Picture and dark screens</a><a href="#message">Send a message</a><a class="out" id="versions" href="/">Versions and updates</a></nav>
+<main><form method="post" action="/" id="config">
+<details id="dials"><summary>Speed dials</summary><p class="soft">Shown on the phone in this order. Drag ⠿ to change it. Names can have 13 characters.</p>
+<div class="row head"><span></span><span>Name</span><span>Number</span></div><div id="list">{rows}</div><button type="button" id="add">Add speed dial</button></details>
+<details{' open' if "SBM24" in error else ''} id="sbm24"><summary>SBM24 side display</summary><p class="soft">Its {MODULE_BUTTONS} buttons. Drag ⠿ to move a button to another place. The ones there move one along, up to the first empty place. Rows left empty stay empty on the module. If the phone doesn’t accept a change here, the buttons from before come back by themselves.</p>
+<div class="mod head"><span></span><span></span><span>Name</span><span>What it does</span><span>Number</span></div>{module_rows(data.get('module', []))}</details>
+<details id="calls"><summary>Call buttons</summary><p class="soft">Which of these the phone shows.</p><div class="checks">{checks}</div>
+<h2>Three lines</h2><div class="checks"><label><input type="checkbox" name="lines" value="yes"{' checked' if data.get('lines', 'yes') == 'yes' else ''}>Show the buttons Line 1, Line 2 and Line 3</label></div>
+<p class="soft">Another line button puts the call on hold and goes to that line. A second caller flashes on a free line. With calls on other lines, Conference brings everyone together. The SBM24 can have these buttons too. Without any line button the phone takes one call at a time, as before.</p></details>
+<details id="forwarding"><summary>Forwarding</summary><h2>Forward calls to</h2><p class="soft">For “Forward all” and “Fwd busy/late” in the menu of the Forward button. The second is for calls that find the phone busy or ring too long. Leave this empty to be asked for the number on the phone each time.</p>
+<input name="forward" aria-label="Forward calls to" inputmode="tel" value="{e(data.get('forward', ''))}">
+<div class="checks" style="margin-top:12px"><label><input type="checkbox" name="menu" value="yes"{' checked' if data.get('menu', 'yes') == 'yes' else ''}>Show both on the phone</label></div>
+<h2>Fwd busy/late: seconds to ring here first</h2><p class="soft">FreePBX’s Ring Time for this extension covers both phones. With 12 seconds here and a Ring Time of 40, the other phone gets 28.</p>
+<input name="late" aria-label="Seconds to ring here first" inputmode="numeric" size="4" value="{e(str(data.get('late', LATE)))}"></details>
+<details id="dialing"><summary>Voicemail and dialing</summary><h2>Message button calls</h2><input name="voicemail" aria-label="Message button calls" value="{e(data['voicemail'])}">
+<h2>Typing a number</h2><div class="checks"><label><input type="checkbox" name="keys" value="yes"{' checked' if data.get('keys', 'yes') == 'yes' else ''}>Open the speaker when a digit is typed with the handset down</label></div></details>
+</form>{picture_section()}
+<details id="message"><summary>Send a message</summary><p class="soft">Shows a page on the phone. The Phone button closes it. The phone's browser keeps the last five messages.</p>
+<label class="soft" for="texttitle">Title, if you want one</label>
+<input id="texttitle" maxlength="30" style="display:block;width:100%;box-sizing:border-box;margin:4px 0 10px">
+<label class="soft" for="text">Message</label>
+<textarea id="text" rows="2" maxlength="400" style="margin-top:4px"></textarea>
+<div class="end" style="margin-top:12px"><button type="button" id="textsend">Send message</button><span class="soft" id="textnote" role="status"></span></div></details></main></div>
+<template id="row">{ROW.format('', '')}</template><script>{SCRIPT}</script></html>"""
+
+
+def handler(applier, password):
+    picture_lock = threading.Lock()
+    restarts = []  # the avaya-restart that runs or ran last
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version, sys_version, timeout = "avaya-web", "", 30
+
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, body="", ctype="text/html", extra=()):
+            body = body if isinstance(body, bytes) else body.encode()
+            self.send_response(status)
+            for k, v in (("Content-Type", ctype if ctype.startswith("image/") else ctype + "; charset=utf-8"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+                         ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), *extra):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def allowed(self):
+            kind, _, token = self.headers.get("Authorization", "").partition(" ")
+            try:
+                given = base64.b64decode(token).partition(b":")[2] if kind == "Basic" else b""
+            except ValueError:
+                given = b""
+            if hmac.compare_digest(given, password):
+                return True
+            time.sleep(1)
+            self.reply(401, "Password needed", "text/plain", [("WWW-Authenticate", 'Basic realm="Avaya buttons"')])
+            return False
+
+        def do_GET(self):
+            if not self.allowed():
+                return
+            if self.path == "/status":
+                self.reply(200, applier.status, "text/plain")
+            elif self.path == "/restart/status":
+                self.restart_status()
+            elif self.path == "/picture/status":
+                self.reply(200, picture_status(), "text/plain")
+            elif self.path.partition("?")[0] == "/picture.jpg" and os.path.exists(PICTURE):
+                with open(PICTURE, "rb") as f:
+                    self.reply(200, f.read(), "image/jpeg")
+            elif self.path == "/":
+                self.reply(200, page(applier.refused or load(), "" if applier.refused else applier.status, applier.status if applier.refused else ""))
+            else:
+                self.reply(404, "Not found", "text/plain")
+
+        def do_POST(self):
+            if not self.allowed():
+                return
+            # another website must not be able to post here with the saved password
+            origin = self.headers.get("Origin")
+            url = urlsplit(self.path)
+            if url.path not in ("/", "/picture", "/picture/remove", "/restart", "/message") or (origin and origin.partition("://")[2] != self.headers.get("Host")):
+                return self.reply(403, "Not allowed", "text/plain")
+            size = self.headers.get("Content-Length", "0" if url.path != "/" else "")
+            if not size.isdigit() or int(size) > (MAX_BODY if url.path == "/" else MAX_PICTURE):
+                return self.reply(413, "Too large", "text/plain")
+            if url.path == "/restart":
+                return self.restart()
+            if url.path == "/message":
+                return self.message(self.rfile.read(int(size)).decode("utf-8", "replace"), parse_qs(url.query).get("title", [""])[0])
+            if url.path != "/":
+                return self.picture(url, self.rfile.read(int(size)))
+            form = parse_qs(self.rfile.read(int(size)).decode("utf-8", "replace"), keep_blank_values=True)
+            labels, numbers = form.get("label", []), form.get("number", [])
+            data = {"features": form.get("feature", []), "voicemail": form.get("voicemail", [""])[0], "forward": form.get("forward", [""])[0], "late": form.get("late", [LATE])[0], "menu": form.get("menu", ["no"])[0], "lines": form.get("lines", ["no"])[0], "keys": form.get("keys", ["no"])[0],
+                    "buttons": [{"label": a, "number": b} for a, b in zip(labels, numbers)],
+                    "module": [{"slot": n, "label": a, "does": b, "number": c} for n, (a, b, c) in enumerate(zip(form.get("mlabel", []), form.get("mdoes", []), form.get("mnumber", [])), 1)]}
+            try:
+                applier.save(check(data))
+            except ValueError as e:
+                return self.reply(400, page(data, applier.status, str(e)))
+            self.reply(303, extra=[("Location", "/")])
+
+        def message(self, text, title):
+            if self.headers.get("X-Avaya") != "1":
+                return self.reply(403, "Not allowed", "text/plain")
+            text, title = ("".join(c for c in t if c == "\n" or c.isprintable()) for t in (text, title))  # what XML does not allow goes
+            r = subprocess.run(["avaya-push", "--message", title, text], capture_output=True, text=True, timeout=150)
+            shown = re.findall(r"^Shown .*$", r.stdout, re.M)
+            self.reply(200 if shown else 400, shown[0] if shown else r.stderr.strip() or "The phone did not take the message.", "text/plain")
+
+        def restart(self):
+            if self.headers.get("X-Avaya") != "1":
+                return self.reply(403, "Not allowed", "text/plain")
+            with picture_lock:
+                if not restarts or restarts[0].poll() is not None:
+                    restarts[:] = [subprocess.Popen(["avaya-restart"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
+            self.reply(200, "Restarting the phone.", "text/plain")
+
+        def restart_status(self):
+            busy, text = bool(restarts) and restarts[0].poll() is None, ""
+            if restarts and os.path.exists("/run/avaya-restart"):
+                with open("/run/avaya-restart") as f:
+                    text = f.read()
+            self.reply(200, text, "text/plain", [("X-Busy", "yes" if busy else "no")])
+
+        def picture(self, url, data):
+            if self.headers.get("X-Avaya") != "1":
+                return self.reply(403, "Not allowed", "text/plain")
+            options = parse_qs(url.query)
+            try:
+                with picture_lock:
+                    if url.path == "/picture/remove":
+                        remove_picture()
+                    else:
+                        save_picture(data, options.get("minutes", [""])[0].strip(), options.get("behind", ["no"])[0] == "yes", options.get("dark", [""])[0].strip())
+            except ValueError as e:
+                return self.reply(400, str(e), "text/plain")
+            self.reply(200, picture_status(), "text/plain")
+
+    return Handler
+
+
+def main():
+    if sys.argv[1:2] == ["--init"]:
+        speed_dials, features, voicemail = sys.argv[2:5]
+        if not os.path.exists(STORE):
+            buttons = [dict(zip(("label", "number"), s.replace("_", " ").split("="))) for s in speed_dials.split()]
+            names = [n for n, _ in FEATURES if n not in OFF_AT_FIRST] if features == "yes" else []
+            store(check({"features": names, "voicemail": voicemail, "buttons": buttons}))
+    elif sys.argv[1:] == ["--write"]:
+        data = load()
+        store(data)  # as this version keeps them
+        write_ini(data)
+        publish_picture()
+    else:
+        with open(PASSWORD, "rb") as f:
+            password = f.read().strip()
+        if not password:
+            sys.exit("no password set")
+        applier = Applier()
+        applier.start()
+        ThreadingHTTPServer(("", PORT), handler(applier, password)).serve_forever()
+
+
+main()

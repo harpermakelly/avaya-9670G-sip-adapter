@@ -1,0 +1,12 @@
+## Avaya 9670G -> adapter
+SET MCIPADD @ADAPTER_IP@
+SET SNTPSRVR "pool.ntp.org"
+SET GMTOFFSET @GMTOFFSET@
+SET L2Q 2
+SET SYSAUDIOPATH 1
+SET BAKLIGHTOFF 0
+## Only this machine may push pages to the phone
+SET TPSLIST @ADAPTER_IP@
+SET PUSHCAP 2222
+## The phone's browser, which also shows the messages pushed to it, is off without a first page
+SET WMLHOME http://@ADAPTER_IP@/messages.wml

@@ -1,0 +1,33 @@
+#!/bin/bash
+# Finds the code of a light on the phone, by switching many on at once and halving them. Without a name it looks for the Phone button's.
+PATH=$PATH:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+WHAT=${1:-Phone button}; O=/root/lights.txt; : >$O
+IP=$(sed -n 's/^Home=//p' /etc/gnugk/gnugk.ini)
+r=$(avaya-send a382200f); [ "$r" = "Sent to 1 phone(s)." ] || { echo "The phone did not get it: $r"; exit 1; }
+note() { echo "$*" | tee -a $O; }
+lights() { # on|off CODE... : a code is the group and the number in it, such as 8205
+	local s=2f c; [ "$1" = on ] || s=20; shift
+	{ sleep 0.3; for c; do printf 'avayasend a3%s%s%s\r\n' "${c:0:2}" $s "${c:2}"; sleep 0.03; done; sleep 0.5; printf 'quit\r\n'; } | nc -s "$IP" -w 5 "$IP" 7000 >/dev/null 2>&1
+}
+lit() { # CODE... : lights these and asks
+	local a; lights on "$@"
+	while read -rp "Is the light of the $WHAT on (y/n)? " a; do case "$a" in y*|Y*) lights off "$@"; return 0;; n*|N*) lights off "$@"; return 1;; esac; done
+	exit 1
+}
+trap 'lights off "${codes[@]}"' EXIT; trap 'exit 1' INT TERM
+echo "Leave the phone alone and watch the light of the $WHAT. Other lights go on and off too, that is fine."
+found=
+for group in 82 80 81 84; do
+	codes=(); for n in $(seq 0 63); do codes+=("$group$(printf %02x "$n")"); done
+	lit "${codes[@]}" || { note "group $group: no"; continue; }
+	note "group $group: yes"
+	while [ ${#codes[@]} -gt 1 ]; do
+		half=$((${#codes[@]} / 2))
+		if lit "${codes[@]:0:half}"; then codes=("${codes[@]:0:half}"); else codes=("${codes[@]:half}"); fi
+	done
+	if lit "${codes[@]}"; then found=${codes[0]}; else note "group $group: it doesn't light up by itself"; fi
+	break
+done
+note "$WHAT: ${found:-not found}"
+echo; echo "Done, your own lights are right again within a minute. Paste this back:"; cat $O

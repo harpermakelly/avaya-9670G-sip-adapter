@@ -1,0 +1,1390 @@
+--- a/GkStatus.cxx
++++ b/GkStatus.cxx
+@@ -1309,6 +1309,12 @@
+ 	m_commands["f"] = e_Find;
+ 	m_commands["findverbose"] = e_FindVerbose;
+ 	m_commands["fv"] = e_FindVerbose;
++	m_commands["avayasend"] = e_AvayaSend;
++	m_commands["avayaback"] = e_AvayaBack;
++	m_commands["avayaopen"] = e_AvayaOpen;
++	m_commands["avayasilent"] = e_AvayaSilent;
++	m_commands["avayalines"] = e_AvayaLines;
++	m_commands["avayalogout"] = e_AvayaLogout;
+ 	m_commands["disconnectip"] = e_DisconnectIp;
+ 	m_commands["dip"] = e_DisconnectIp;
+ 	m_commands["disconnectcall"] = e_DisconnectCall;
+@@ -1890,6 +1896,41 @@
+ 	PStringArray args;
+ 	switch (m_gkStatus->ParseCommand(cmd, args))
+ 	{
++	case GkStatus::e_AvayaSend:
++		// send a CCMS message given as hex digits, for example AvayaSend a3802f0f
++		if (args.GetSize() == 2 && args[1].GetLength() % 2 == 0 && args[1].FindSpan("0123456789abcdefABCDEF") == P_MAX_INDEX)
++			SoftPBX::AvayaSend(args[1]);
++		else
++			CommandError("Syntax Error: AvayaSend HEX_BYTES");
++		break;
++	case GkStatus::e_AvayaSilent:
++		// ends by itself, so the ring comes back if whoever asked for this is gone
++		if (args.GetSize() == 2 && args[1].FindSpan("0123456789") == P_MAX_INDEX && args[1].AsUnsigned() <= 600) {
++			RegistrationTable::Instance()->SetAvayaSilent(args[1].AsUnsigned());
++			GkStatus::Instance()->SignalStatus("Silent for " + args[1] + " seconds\r\n");
++		} else
++			CommandError("Syntax Error: AvayaSilent SECONDS");
++		break;
++	case GkStatus::e_AvayaLines:
++		if (args.GetSize() == 3 && args[1].FindSpan("0123456789") == P_MAX_INDEX && args[2].FindSpan("0123456789") == P_MAX_INDEX
++			&& args[1].AsUnsigned() <= RegistrationTable::AvayaInConference)
++			RegistrationTable::Instance()->SetAvayaLines(args[1].AsUnsigned(), args[2].AsUnsigned());
++		else
++			CommandError("Syntax Error: AvayaLines MODE LINE");
++		break;
++	case GkStatus::e_AvayaLogout:
++		// what a phone does with this may depend on the reason
++		if (args.GetSize() == 3 && args[2].FindSpan("0123456789") == P_MAX_INDEX && args[2].AsUnsigned() <= H225_UnregRequestReason::e_maintenance)
++			SoftPBX::AvayaLogout(args[1], args[2].AsUnsigned());
++		else
++			CommandError("Syntax Error: AvayaLogout IP_ADDRESS REASON");
++		break;
++	case GkStatus::e_AvayaBack:
++		CallTable::Instance()->EndAvayaConsulting();
++		break;
++	case GkStatus::e_AvayaOpen:
++		SoftPBX::AvayaOpen();
++		break;
+ 	case GkStatus::e_DisconnectIp:
+ 		// disconnect call on this IP number
+ 		if (args.GetSize() == 2)
+--- a/ProxyChannel.cxx
++++ b/ProxyChannel.cxx
+@@ -2240,6 +2240,13 @@
+ 	}
+ 
+ 	// make sure no endpoint keeps a pointer to this socket
++#ifdef HAS_AVAYA_SUPPORT
++	if (!m_ccmsEndpointId.GetValue().IsEmpty()) {
++		const endptr ccmsEP = RegistrationTable::Instance()->FindByEndpointId(m_ccmsEndpointId);
++		if (ccmsEP)
++			ccmsEP->OnCCMSSocketDeleted(this);
++	}
++#endif
+ 	if (m_isnatsocket)
+ 		RegistrationTable::Instance()->OnNATSocketDeleted(this);
+ #ifdef HAS_H46018
+@@ -5251,6 +5258,8 @@
+ 	if ((m_crv & 0x7fffu) == 1) { /* CCMS sigchan */
+ 		H225_TransportAddress _peerAddress = SocketToH225TransportAddr(_peerAddr, _peerPort);
+ 		ep = RegistrationTable::Instance()->FindBySignalAdr(_peerAddress);
++		if (!ep)	// phone may use another source port than the signaling port it has registered
++			ep = RegistrationTable::Instance()->FindBySignalAdrIgnorePort(_peerAddress);
+ 		if (ep && ep->IsAvaya()) {
+ 			PTRACE(3, Type() << "\tAvaya: CCMS EP " << ep->PrintOn(false));
+ 			bAvayaCCMS = true;
+@@ -5769,6 +5778,8 @@
+ //			PTRACE(3, Type() << "\tAvaya: CCMS EP " << ep->PrintOn(false));
+ 
+ 			ep->SetCCMS(call);
++			ep->SetCCMSSocket(this);
++			m_ccmsEndpointId = ep->GetEndpointIdentifier();
+ 			call->SetCalling(ep);
+ 			call->SetCallSignalSocketCalling(this);
+ 
+@@ -5851,7 +5862,7 @@
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[10] =  now->tm_sec;
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[11] =  now->tm_mday;
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[12] =  now->tm_mon+1;
+-					CCMS_vdtUpdate_displayUpdateDateTime_Current[13] =  now->tm_year / 100;
++					CCMS_vdtUpdate_displayUpdateDateTime_Current[13] =  now->tm_year % 100;
+ 					BuildInformationPDU(newq931, true, CCMS_vdtUpdate_displayUpdateDateTime_Current, sizeof(CCMS_vdtUpdate_displayUpdateDateTime_Current));
+ 					newq931.Encode(lBuffer);
+ 					TransmitData(lBuffer);
+@@ -5869,7 +5880,7 @@
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[10] =  now->tm_sec;
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[11] =  now->tm_mday;
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[12] =  now->tm_mon + 1;
+-					CCMS_vdtUpdate_displayUpdateDateTime_Current[13] =  now->tm_year / 100;
++					CCMS_vdtUpdate_displayUpdateDateTime_Current[13] =  now->tm_year % 100;
+ 					BuildInformationPDU(newq931, true, CCMS_vdtUpdate_displayUpdateDateTime_Current, sizeof(CCMS_vdtUpdate_displayUpdateDateTime_Current));
+ 					newq931.Encode(lBuffer);
+ 					TransmitData(lBuffer);
+@@ -5892,7 +5903,7 @@
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[10] =  now->tm_sec;
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[11] =  now->tm_mday;
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[12] =  now->tm_mon + 1;
+-					CCMS_vdtUpdate_displayUpdateDateTime_Current[13] =  now->tm_year / 100;
++					CCMS_vdtUpdate_displayUpdateDateTime_Current[13] =  now->tm_year % 100;
+ 					BuildInformationPDU(newq931, true, CCMS_vdtUpdate_displayUpdateDateTime_Current, sizeof(CCMS_vdtUpdate_displayUpdateDateTime_Current));
+ 					newq931.Encode(lBuffer);
+ 					TransmitData(lBuffer);
+@@ -5925,7 +5936,7 @@
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[10] =  now->tm_sec;
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[11] =  now->tm_mday;
+ 					CCMS_vdtUpdate_displayUpdateDateTime_Current[12] =  now->tm_mon + 1;
+-					CCMS_vdtUpdate_displayUpdateDateTime_Current[13] =  now->tm_year / 100;
++					CCMS_vdtUpdate_displayUpdateDateTime_Current[13] =  now->tm_year % 100;
+ 					BuildInformationPDU(newq931, true, CCMS_vdtUpdate_displayUpdateDateTime_Current, sizeof(CCMS_vdtUpdate_displayUpdateDateTime_Current));
+ 					newq931.Encode(lBuffer);
+ 					TransmitData(lBuffer);
+@@ -6511,7 +6522,7 @@
+ 		if (bAvaya) {
+ 			CallRec* ccms = ep->GetCCMS();
+ 			/* We must check here that this is Avaya/Lucent EP */
+-			if ((WORD)(m_call->GetCallRef() & 0x7fffu) != 1 && ccms) /* Not a CCMS sigchan, regular call, but we have CCMS EP */ {
++			if (!IsAvayaCCMS() && ccms) /* Not a CCMS sigchan, regular call, but we have CCMS EP */ {
+ 				PBYTEArray	lBuffer;
+ 				Q931		newq931;
+ 
+@@ -6547,6 +6558,8 @@
+ 					unsigned char CCMS_VDTU_LDNUCA1F_Current[CCMS_vdtUpdate_loadDisplayCA1Flash_NEW_Length];
+ 
+ 					memcpy(CCMS_VDTU_RDNA_Current, CCMS_vdtUpdate_ringerDisplayName_NEW, CCMS_vdtUpdate_ringerDisplayName_NEW_Length);
++					if (RegistrationTable::Instance()->IsAvayaSilent())
++						CCMS_VDTU_RDNA_Current[4] = 0x40;	/* ringer off, the call shows all the same */
+ 					memcpy(CCMS_VDTU_LDNA_Current, CCMS_vdtUpdate_loadDisplayName_NEW, CCMS_vdtUpdate_loadDisplayName_NEW_Length);
+ 					memcpy(CCMS_VDTU_LDNU_Current, CCMS_vdtUpdate_loadDisplayNum_NEW, CCMS_vdtUpdate_loadDisplayNum_NEW_Length);
+ 					memcpy(CCMS_VDTU_LDNUCA1F_Current,CCMS_vdtUpdate_loadDisplayCA1Flash_NEW, CCMS_vdtUpdate_loadDisplayCA1Flash_NEW_Length);
+@@ -6560,6 +6573,13 @@
+ 					PTRACE(3, Type() << "\tAvaya: Display \"" + newDisplayIE + "\" <" +
+ 						newCallingPartyNumberIE + ">");
+ 
++					/* Marked by the switching engine: show and log this call, but don't ring */
++					const PString silentMark = "~silent~";
++					if (newDisplayIE.Left(silentMark.GetLength()) == silentMark) {
++						newDisplayIE = newDisplayIE.Mid(silentMark.GetLength());
++						CCMS_VDTU_RDNA_Current[4] = 0x40;	// ringer off
++					}
++
+ 					/* Copying from Display IE to local buffer */
+ 					memcpy(displayName,( (const unsigned char *) newDisplayIE), ((newDisplayIE.GetLength() > 0) ?
+ 						((newDisplayIE.GetLength() <= 14) ? newDisplayIE.GetLength() : 14) : 0));
+@@ -7344,6 +7364,49 @@
+ 	}
+ }
+ 
++#ifdef HAS_AVAYA_SUPPORT
++// Asterisk's features.conf knows the hold button by this digit
++static const char * const AvayaHoldDigit = "A";
++
++// The phone's own connection always has call reference 1. The switching engine starts with a random one,
++// so one of its first calls can have it too.
++bool CallSignalSocket::IsAvayaCCMS() const
++{
++	if ((m_crv & 0x7fffu) != 1)
++		return false;
++	const endptr calling = m_call ? m_call->GetCallingParty() : endptr();
++	return !calling || calling->IsAvaya();
++}
++
++// pass a feature button to the switching engine, and show on the line lamp if the call is on hold
++static void SendAvayaFeatureDigit(CallRec * call, const endptr & ep, CallSignalSocket * css, bool fromDest, const PString & digit)
++{
++	Q931 q931;
++	PBYTEArray buffer;
++	css->BuildInformationPDU(q931, fromDest, NULL, 0, 0);
++	q931.SetKeypad(digit);
++	q931.Encode(buffer);
++	css->TransmitData(buffer);
++	if (digit == AvayaHoldDigit) {
++		call->SetAvayaHeld(!call->IsAvayaHeld());
++		PTRACE(1, "CCMS\tCall is " << (call->IsAvayaHeld() ? "on hold" : "back from hold"));
++		const BYTE heldLamp = (BYTE)GkConfig()->GetInteger(ProxySection, "AvayaHoldLamp", 0x28);
++		const BYTE lamp[] = { 0xa3, 0x80, (BYTE)(call->IsAvayaHeld() ? heldLamp : 0x2f), 0x0f };
++		ep->SendCCMS(PBYTEArray(lamp, sizeof(lamp)));
++		GkStatus::Instance()->SignalStatus(PString("AvayaHeld\r\n"), STATUS_TRACE_LEVEL_CDR);	// for the light of the Hold button
++	}
++}
++
++// dial a whole number, '#' ends it, so there is no wait
++static void SendAvayaNumber(CallRec * call, const endptr & ep, CallSignalSocket * css, bool fromDest, const PString & number)
++{
++	PTRACE(1, "CCMS\tDialling " << number);
++	for (PINDEX n = 0; n < number.GetLength(); ++n)
++		SendAvayaFeatureDigit(call, ep, css, fromDest, number[n]);
++	SendAvayaFeatureDigit(call, ep, css, fromDest, "#");
++}
++#endif
++
+ void CallSignalSocket::OnConnect(SignalingMsg *msg)
+ {
+ 	ConnectMsg *connect = dynamic_cast<ConnectMsg*>(msg);
+@@ -7395,8 +7458,27 @@
+ 		}
+ 	}
+ 
++#ifdef HAS_AVAYA_SUPPORT
++	PString typedAhead;	// digits typed while the line was opening
++#endif
+ 	if (m_call) {
+ 		m_call->SetConnected();
++#ifdef HAS_AVAYA_SUPPORT
++		// a number picked on the phone before the line was open
++		if (m_call->GetCallingParty() && m_call->GetCallingParty()->IsAvaya()) {
++			const PString number = m_call->GetCallingParty()->TakeAvayaPendingNumber();
++			const PString typed = EndpointRec::TakeAvayaTypedAhead();
++			if (!number.IsEmpty())
++				SendAvayaNumber(m_call.operator->(), m_call->GetCallingParty(), this, true, number);
++			else if (!typed.IsEmpty()) {
++				// more digits may follow, so no '#' here
++				PTRACE(1, "CCMS\tLine is open, dialling " << typed << " typed before");
++				typedAhead = typed;
++				for (PINDEX n = 0; n < typed.GetLength(); ++n)
++					SendAvayaFeatureDigit(m_call.operator->(), m_call->GetCallingParty(), this, true, typed[n]);
++			}
++		}
++#endif
+ 		RasServer::Instance()->LogAcctEvent(GkAcctLogger::AcctConnect, m_call);
+ 	}
+ 
+@@ -7517,6 +7599,10 @@
+ 			css->TransmitData(newbuf);
+ 			PThread::Sleep(1);
+ 
++			// That cleared the line on the display, so put the digits typed before back
++			m_call->GetCallingParty()->SetAvayaShowKeys(!typedAhead.IsEmpty());
++			m_call->GetCallingParty()->ShowAvayaText(typedAhead);
++
+ 			css->BuildFacilityPDU(newq931, H225_FacilityReason::e_undefinedReason, &m_fastStart, false, true);
+ 			newq931.Encode(newbuf);
+ 			css->TransmitData(newbuf);
+@@ -8115,7 +8201,7 @@
+ #endif
+ #ifdef HAS_AVAYA_SUPPORT
+ 	/* Avaya hack */
+-	if ((m_crv & 0x7fffu) == 1) {
++	if (IsAvayaCCMS()) {
+ 		H225_H323_UserInformation * uuie = msg->GetUUIE();
+ 		if (uuie) {
+ 			if (uuie->m_h323_uu_pdu.HasOptionalField(H225_H323_UU_PDU::e_nonStandardControl)) {
+@@ -8128,13 +8214,31 @@
+ 						msg->GetPeerAddr(_peerAddr, _peerPort);
+ 						H225_TransportAddress _peerAddress = SocketToH225TransportAddr(_peerAddr, _peerPort);
+ 						endptr ep = RegistrationTable::Instance()->FindBySignalAdr(_peerAddress);
++						if (!ep) {
++							ep = RegistrationTable::Instance()->FindBySignalAdrIgnorePort(_peerAddress);
++							if (ep)
++								_peerAddress = ep->GetCallSignalAddress();
++						}
+ 						if (ep && ep->IsAvaya()) {
+ 							PASN_OctetString osCCMS = uuie->m_h323_uu_pdu.m_nonStandardControl[0].m_data;
+ 
++							// any CCMS message proves the phone is alive: the terminal ID response differs per model,
++							// so don't rely on the one value below to keep the registration
++							ep->Update();
++
++							// CCMS is reverse engineered: always log the raw bytes, so messages from untested models can be added
++							{
++								PString ccmsHex;
++								for (PINDEX i = 0; i < osCCMS.GetSize(); ++i)
++									ccmsHex += PString(PString::Printf, "%02x ", (unsigned)osCCMS[i]);
++								PTRACE(1, "CCMS\tfrom " << AsDotString(_peerAddress) << ": " << ccmsHex);
++							}
++
+ 							PASN_OctetString osOnhook((const char *)CCMS_switchHookResponseOnhook, sizeof(CCMS_switchHookResponseOnhook));
+ 							PASN_OctetString osOnhook2((const char *)CCMS_switchHookResponseOnhook2, sizeof(CCMS_switchHookResponseOnhook2));
+ 							PASN_OctetString osOffhook((const char *)CCMS_switchHookResponseOffhook, sizeof(CCMS_switchHookResponseOffhook));
+ 							PASN_OctetString osOffhook2((const char *)CCMS_switchHookResponseOffhook2, sizeof(CCMS_switchHookResponseOffhook2));
++							PASN_OctetString osOffhook3((const char *)CCMS_switchHookResponseOffHook3, sizeof(CCMS_switchHookResponseOffHook3));
+ 							PASN_OctetString osTerminalIDResponse((const char *)CCMS_terminalIDResponse, sizeof(CCMS_terminalIDResponse));
+ 
+ 							PASN_OctetString osDigit1((const char *)CCMS_vdtUpdate_Digit1, sizeof(CCMS_vdtUpdate_Digit1));
+@@ -8168,6 +8272,150 @@
+ 								PTRACE(6, Type() << "\tAvaya: Called " << (called ? called->PrintOn(false) : PString("unregistered")));
+ 							}
+ 
++							/* A whole number at once, from the contacts, the call log or the redial button: 38 37 LEN 00 00 03 DIGITS 00
++							   Feature buttons: the config maps the button code to a DTMF digit (A-D) for the switching engine, or to "dial NUMBER" */
++							if (osCCMS.GetSize() == 5 && osCCMS[3] == 0x7f && osCCMS[4] >= 1 && osCCMS[4] <= 12) {
++								const char key = " 1234567890*#"[osCCMS[4]];
++								EndpointRec::OnAvayaKey(key);
++								// typed with the handset down: open the speaker, the keys follow when the line is open
++								const bool opening = call ? (calling && calling->IsAvaya() && !call->IsConnected())
++									: (GkConfig()->GetBoolean("AvayaButtons", "openonkeys", true)
++										&& (key != '#' || EndpointRec::HasAvayaTypedAhead()) && ep->OpenAvayaLine());
++								if (opening) {
++									EndpointRec::TypeAvayaAhead(key);
++									m_result = NoData;
++									return;
++								}
++								if (call && ep->IsAvayaShowKeys())
++									ep->ShowAvayaText(PString(key));
++							} else if (osCCMS.GetSize() == 5 && osCCMS[3] == 0x80 && (osCCMS[4] == 1 || osCCMS[4] == 2)) {
++								EndpointRec::OnAvayaLine(osCCMS[4] == 2);
++								ep->SetAvayaShowKeys(false);
++								if (osCCMS[4] == 2) {
++									ep->OnAvayaLineOpened();
++									GkStatus::Instance()->SignalStatus("AvayaOpened\r\n", STATUS_TRACE_LEVEL_CDR);
++								} else if (ep->GetHook() == EndpointRec::hsOffhook)
++									ep->TakeAvayaPendingNumber();	// hung up before it was dialled
++							}
++							PString digit, number;
++							if (osCCMS.GetSize() > 7 && osCCMS[2] == 0x37 && osCCMS[6] == 0x03) {
++								for (PINDEX n = 7; n < osCCMS.GetSize() && osCCMS[n] != 0; ++n)
++									if (strchr("0123456789*", osCCMS[n]))
++										number += (char)osCCMS[n];
++								number = EndpointRec::GetAvayaDialled(number);
++							} else if (osCCMS.GetSize() == 5) {
++								const PString button(PString::Printf, "%02x%02x", (unsigned)osCCMS[3], (unsigned)osCCMS[4]);
++								digit = GkConfig()->GetString("AvayaButtons", button, "");
++								// the line button takes a held call back
++								if (digit.IsEmpty() && call && call->IsAvayaHeld() && button == "6007") {
++									digit = AvayaHoldDigit;
++									ep->SetHook(EndpointRec::hsOffhook);
++								}
++								if (digit.Left(5) == "dial ") {
++									number = digit.Mid(5).Trim();
++									digit = "";
++								} else if (digit == "dnd" || digit == "drop all" || digit.Left(8) == "forward ") {
++									// avaya-helper switches these on and off
++									PTRACE(1, "CCMS\tButton " << button << ", switching " << digit);
++									if (!call)
++										ep->IgnoreNextAvayaOffhook();
++									GkStatus::Instance()->SignalStatus("AvayaSwitch|" + digit + "\r\n", STATUS_TRACE_LEVEL_CDR);
++									m_result = NoData;
++									return;
++								} else if (digit.Left(5) == "line ") {
++									const PString line = digit.Mid(5).Trim();
++									if (!call) {
++										// opens the line like a button that dials. The switching engine takes this number for the button.
++										number = "*3*" + line + "*";
++										digit = "";
++									} else if (!call->IsConnected()) {
++										// ringing: the button answers. An own line that is still opening needs no help.
++										if (called && called->IsAvaya()) {
++											static const BYTE answer[] = { 0x89 };
++											PTRACE(1, "CCMS\tButton " << button << ", answering the call");
++											ep->SendCCMS(PBYTEArray(answer, sizeof(answer)));
++										}
++										m_result = NoData;
++										return;
++									} else {
++										const bool lineClosed = ep->GetHook() != EndpointRec::hsOffhook;	// hung up with a call on hold
++										if (lineClosed) {
++											static const BYTE openSpeaker[] = { 0x89 };
++											ep->SetHook(EndpointRec::hsOffhook);
++											ep->SendCCMS(PBYTEArray(openSpeaker, sizeof(openSpeaker)));
++										}
++										if (call->IsAvayaHeld() && line.AsUnsigned() == RegistrationTable::Instance()->GetAvayaLine()) {
++											digit = AvayaHoldDigit;	// takes the call back
++										} else if (call->IsAvayaConsulting()) {
++											PTRACE(1, "CCMS\tButton " << button << " ignored during a transfer");
++											m_result = NoData;
++											return;
++										} else {
++											PTRACE(1, "CCMS\tButton " << button << ", to line " << line);
++											call->SetAvayaHeld(false);	// from here avaya-helper keeps the call for the line
++											GkStatus::Instance()->SignalStatus("AvayaLine|" + line + "\r\n", STATUS_TRACE_LEVEL_CDR);
++											m_result = NoData;
++											return;
++										}
++									}
++								} else if (digit.Left(5) == "ring ") {
++									// the phone doesn't open the line for this button
++									number = digit.Mid(5).Trim();
++									digit = "";
++									if (!call) {
++										PTRACE(1, "CCMS\tButton " << button << ", opening the line for " << number);
++										ep->SetAvayaPendingNumber(number);
++										ep->OpenAvayaLine();
++										// avaya-helper calls the phone if the line stays closed
++										GkStatus::Instance()->SignalStatus("AvayaRing|" + number + "\r\n", STATUS_TRACE_LEVEL_CDR);
++										m_result = NoData;
++										return;
++									}
++								}
++							}
++							if (!digit.IsEmpty() || !number.IsEmpty()) {
++								const bool toCalling = calling && !calling->IsAvaya();
++								CallSignalSocket * css = call ? (toCalling ? call->GetCallSignalSocketCalling() : call->GetCallSignalSocketCalled()) : NULL;
++								if (!number.IsEmpty() && (!css || !call->IsConnected())) {
++									PTRACE(1, "CCMS\tDialling " << number << " as soon as the line is open");
++									ep->SetAvayaPendingNumber(number);
++									// The phone opens the line for its own buttons, but not for those of a module.
++									// avaya-helper sees to it when the line stays closed.
++									if (!call && ep->GetHook() != EndpointRec::hsOffhook && osCCMS.GetSize() == 5) {
++										if (osCCMS[3] == 0x61)
++											ep->OpenAvayaLine();
++										GkStatus::Instance()->SignalStatus("AvayaDial|" + number + "\r\n", STATUS_TRACE_LEVEL_CDR);
++									}
++								} else if (!css) {
++									PTRACE(1, "CCMS\tButton " << digit << " ignored without a call");
++								} else if (!number.IsEmpty()) {
++									SendAvayaNumber(call, ep, css, !toCalling, number);
++								} else if (!call->IsAvayaConsulting() && strchr("ABCD", digit[0])
++									&& (digit == "D"	// ends the call in any state, which the switching engine only does in some
++										|| RegistrationTable::Instance()->GetAvayaLinesMode() == RegistrationTable::AvayaInConference
++										|| (digit == "C" && RegistrationTable::Instance()->GetAvayaLinesMode() == RegistrationTable::AvayaMoreCalls))) {
++									PTRACE(1, "CCMS\tButton " << digit << ", for avaya-helper");
++									call->SetAvayaHeld(false);
++									GkStatus::Instance()->SignalStatus("AvayaKey|" + digit + "\r\n", STATUS_TRACE_LEVEL_CDR);
++								} else {
++									// Transfer and Conference both start by calling a third party
++									const bool consulting = call->IsAvayaConsulting();
++									if (digit == "B" || digit == "C")
++										call->SetAvayaConsulting(!consulting);
++									else if (digit == "D")
++										call->SetAvayaConsulting(false);
++									if (digit == "C" && !consulting)
++										digit = "B";
++									PTRACE(1, "CCMS\tButton " << digit);
++									SendAvayaFeatureDigit(call, ep, css, !toCalling, digit);
++									// dial tone for the third party's number, without the switching engine's short time limit
++									if (digit == "B" && !consulting)
++										SendAvayaNumber(call, ep, css, !toCalling, "*1*1*");
++								}
++								m_result = NoData;
++								return;
++							}
++
+ 							/* Checking if this is a DIGITS 1 command */
+ 							if (Toolkit::Instance()->PASNEqual(&osCCMS, &osDigit1)) {
+ 								PTRACE(3, Type() << "\tAvaya: CCMS EP DIGIT 1 " << ep->PrintOn(false));
+@@ -8557,7 +8805,10 @@
+ 							if (Toolkit::Instance()->PASNEqual(&osCCMS, &osOnhook) ||
+ 								Toolkit::Instance()->PASNEqual(&osCCMS, &osOnhook2)) {
+ 								PTRACE(3, Type() << "\tAvaya: CCMS EP ON-HOOK " << ep->PrintOn(false));
+-								if (ep->GetHook() != EndpointRec::hsOnhook) {
++								if (call && call->IsAvayaHeld() && ep->GetHook() != EndpointRec::hsOnhook) {
++									PTRACE(1, "CCMS\tHung up with a call on hold, keeping the call");
++									ep->SetHook(EndpointRec::hsOnhook);
++								} else if (ep->GetHook() != EndpointRec::hsOnhook) {
+ 									if (1) {
+ 										PBYTEArray	lBuffer;
+ 										Q931		newq931;
+@@ -8628,10 +8879,25 @@
+ 
+ 							/* Checking if this is OFF-HOOK command */
+ 							if (Toolkit::Instance()->PASNEqual(&osCCMS, &osOffhook) ||
+-								Toolkit::Instance()->PASNEqual(&osCCMS, &osOffhook2)) {
++								Toolkit::Instance()->PASNEqual(&osCCMS, &osOffhook2) ||
++								Toolkit::Instance()->PASNEqual(&osCCMS, &osOffhook3)) {
+ 								PTRACE(3, Type() << "\tAvaya: CCMS EP OFF-HOOK " << ep->PrintOn(false));
+ 
+-								if (ep->GetHook() != EndpointRec::hsOffhook) {
++								if (ep->IsAvayaPollAnswer() && Toolkit::Instance()->PASNEqual(&osCCMS, &osOffhook3)) {
++									// we asked if the phone is still there. Nobody touched it, so no call is taken back or started
++									PTRACE(1, "CCMS\tThe phone is still there, its line is open");
++								} else if (!call && ep->IsAvayaOffhookIgnored()) {
++									static const BYTE disconnect[] = { 0x84 };
++									PTRACE(1, "CCMS\tClosing the line again, the button wasn't for a call");
++									ep->SendCCMS(PBYTEArray(disconnect, sizeof(disconnect)));
++								} else if (call && call->IsAvayaHeld()) {
++									const bool toCalling = calling && !calling->IsAvaya();
++									CallSignalSocket * css = toCalling ? call->GetCallSignalSocketCalling() : call->GetCallSignalSocketCalled();
++									PTRACE(1, "CCMS\tPicked up with a call on hold, taking it back");
++									ep->SetHook(EndpointRec::hsOffhook);
++									if (css)
++										SendAvayaFeatureDigit(call, ep, css, !toCalling, AvayaHoldDigit);
++								} else if (ep->GetHook() != EndpointRec::hsOffhook) {
+ 									PBYTEArray	newBuf;
+ 									Q931		newq931;
+ 									PIPSocket::Address	ip;
+@@ -8792,9 +9058,6 @@
+ 										SetUUIE(newq931, newuuie);
+ 										newq931.Encode(css->buffer);
+ 
+-										css->remote->TransmitData(css->buffer);
+-										PThread::Sleep(1);
+-
+ 										newCall->SetProxyMode(CallRec::ProxyDisabled);
+ // It will be set in OnConnect
+ //										newCall->SetConnected();
+@@ -8810,6 +9073,10 @@
+ 
+ 										CallTable::Instance()->Insert(newCall);
+ 
++										// only now, the gateway's ARQ for this call is rejected when the call isn't in the table yet
++										css->remote->TransmitData(css->buffer);
++										PThread::Sleep(1);
++
+ 										PTRACE(3, Type() << "\tAvaya: NewCalling " << newCall->GetCallingParty()->PrintOn(false));
+ 										PTRACE(3, Type() << "\tAvaya: CGSS " << newCall->GetCallSignalSocketCalling());
+ 										PTRACE(3, Type() << "\tAvaya: NewCalled " << newCall->GetCalledParty()->PrintOn(false));
+@@ -8938,15 +9205,21 @@
+ 					PTRACE(3, Type() << "\tAvaya: Keypad IE present " + q931.GetKeypad());
+ 					Q931 newq931;
+ 					PBYTEArray newbuf;
+-					css->BuildInformationPDU(newq931, true, CCMS_vdtUpdate_displayModuleInspect, sizeof(CCMS_vdtUpdate_displayModuleInspect));
+-					newq931.Encode(newbuf);
+-					css->TransmitData(newbuf);
+-					PThread::Sleep(1);
+-
+-					css->BuildInformationPDU(newq931, true, CCMS_vdtUpdate_TARingbackRemoved, sizeof(CCMS_vdtUpdate_TARingbackRemoved));
+-					newq931.Encode(newbuf);
+-					css->TransmitData(newbuf);
+-					PThread::Sleep(1);
++					// what to tell the phone when dialling is done: 1 = display to inspect mode, 2 = tone off
++					const long dialDone = GkConfig()->GetInteger(ProxySection, "AvayaDialDone", 3);
++					m_call->GetCallingParty()->SetAvayaShowKeys(false);	// what is typed from now on is for the other side
++					if (dialDone & 1) {
++						css->BuildInformationPDU(newq931, true, CCMS_vdtUpdate_displayModuleInspect, sizeof(CCMS_vdtUpdate_displayModuleInspect));
++						newq931.Encode(newbuf);
++						css->TransmitData(newbuf);
++						PThread::Sleep(1);
++					}
++					if (dialDone & 2) {
++						css->BuildInformationPDU(newq931, true, CCMS_vdtUpdate_TARingbackRemoved, sizeof(CCMS_vdtUpdate_TARingbackRemoved));
++						newq931.Encode(newbuf);
++						css->TransmitData(newbuf);
++						PThread::Sleep(1);
++					}
+ 					m_result = NoData;
+ 					return;
+ 				}
+@@ -9751,7 +10024,7 @@
+ 		if (called && called->IsAvaya()) {
+ 			ccms = called->GetCCMS();
+ 			PTRACE(3, Type() << "\tAvaya: Called CCMS " << ccms);
+-			if (ccms && ((m_crv & 0x7fffu) != 1)) {
++			if (ccms && !IsAvayaCCMS()) {
+ 				CallSignalSocket* css = ccms->GetCallSignalSocketCalling();
+ 				if (css) {
+ 					PTRACE(3, Type() << "\tAvaya: CCMS EP " << called->PrintOn(true));
+@@ -9806,7 +10079,7 @@
+ 		if (calling && calling->IsAvaya()) {
+ 			ccms = calling->GetCCMS();
+ 			PTRACE(3, Type() << "\tAvaya: Calling CCMS " << ccms);
+-			if (ccms && ((m_crv & 0x7fffu) != 1)) {
++			if (ccms && !IsAvayaCCMS()) {
+ 				CallSignalSocket* css = ccms->GetCallSignalSocketCalling();
+ 				if (css) {
+ 					PTRACE(3, Type() << "\tAvaya: CCMS EP " << calling->PrintOn(true));
+--- a/RasSrv.cxx
++++ b/RasSrv.cxx
+@@ -1849,6 +1849,202 @@
+ }
+ 
+ #ifdef HAS_AVAYA_SUPPORT
++namespace {
++
++// Extensions the button messages below have room for
++static bool IsAvayaLogin(const PString & ext) { return ext.GetLength() >= 3 && ext.GetLength() <= 7; }
++
++// One button: 2 flag bits, 4 bits for the module it is on (0 = the phone, 3 = its display), 6 bits for its number there
++static void AppendAvayaButton(std::vector<BYTE> & out, unsigned module, unsigned index, unsigned type, const PString & ext, const PString & label, bool withLabels)
++{
++	out.push_back((BYTE)((withLabels ? 0xc0 : 0x40) | (module << 2) | (index >> 4)));
++	out.push_back((BYTE)(index << 4));
++	out.push_back((BYTE)(type >> 8));
++	out.push_back((BYTE)type);
++	out.push_back((BYTE)(ext.GetLength() << 3));
++	for (PINDEX c = 0; c < ext.GetLength(); ++c)
++		out.push_back(ext[c]);
++	if (withLabels) {
++		// extension additions: the label and the button flags
++		const PINDEX len = label.GetLength();
++		out.push_back(0x09);
++		out.push_back(0x80);
++		out.push_back((BYTE)(len + 1));
++		out.push_back((BYTE)len);
++		for (PINDEX c = 0; c < len; ++c)
++			out.push_back(label[c]);
++		out.push_back(0x01);
++		out.push_back(0xa8);
++	}
++}
++
++// Buttons shown on the phone: the line, the extra ones from the config, those on button modules, and the 3 of the display module
++static void AppendAvayaButtons(PBYTEArray & data, const PString & ext, bool withLabels)
++{
++	static const BYTE displayButtons[] = { 0x0c, 0x10, 0x00, 0x42, 0x0c, 0x20, 0x00, 0x0f, 0x0c, 0x30, 0x01, 0x46 };
++	const PINDEX lineButton = 7;
++	PStringToString labels = GkConfig()->GetAllKeyValues("AvayaButtonLabels");
++	std::map<PINDEX, PString> buttons;
++	buttons[lineButton] = ext;
++	for (PINDEX i = 0; i < labels.GetSize(); ++i) {
++		const PINDEX index = labels.GetKeyAt(i).AsUnsigned();
++		if (index > lineButton && index <= 30 && !labels.GetDataAt(i).IsEmpty())
++			buttons[index] = labels.GetDataAt(i).Left(13);
++	}
++
++	std::vector<BYTE> out;
++	unsigned count = 3;
++	for (std::map<PINDEX, PString>::const_iterator b = buttons.begin(); b != buttons.end(); ++b, ++count) {
++		const unsigned type = (b->first == lineButton) ? 6 : GkConfig()->GetInteger("AvayaButtonTypes", PString(b->first), 6);
++		AppendAvayaButton(out, 0, b->first, type, ext, b->second, withLabels);
++	}
++	// MODULE.BUTTON=label, and the type under the same name
++	PStringToString moduleLabels = GkConfig()->GetAllKeyValues("AvayaModuleLabels");
++	std::map<std::pair<unsigned, unsigned>, PINDEX> moduleButtons;	// the config has them in no particular order, the phone gets them by number
++	for (PINDEX i = 0; i < moduleLabels.GetSize(); ++i) {
++		const PStringArray key = moduleLabels.GetKeyAt(i).Tokenise(".");
++		const unsigned module = key.GetSize() == 2 ? key[0].AsUnsigned() : 0, index = key.GetSize() == 2 ? key[1].AsUnsigned() : 0;
++		if (module >= 1 && module <= 7 && module != 3 && index >= 1 && index <= 63)
++			moduleButtons[std::make_pair(module, index)] = i;
++	}
++	for (std::map<std::pair<unsigned, unsigned>, PINDEX>::const_iterator b = moduleButtons.begin(); b != moduleButtons.end() && count < 100; ++b, ++count) {
++		const unsigned type = GkConfig()->GetInteger("AvayaModuleTypes", moduleLabels.GetKeyAt(b->second), 6);
++		AppendAvayaButton(out, b->first.first, b->first.second, type, ext, moduleLabels.GetDataAt(b->second).Left(13), withLabels);
++	}
++	out.insert(out.begin(), (BYTE)count);
++	out.insert(out.end(), displayButtons, displayButtons + sizeof(displayButtons));
++
++	PINDEX pos = data.GetSize();
++	if (withLabels) {
++		// open type: PER length in front
++		if (out.size() > 127) {
++			data.SetSize(pos + 1);
++			data[pos++] = (BYTE)(0x80 | (out.size() >> 8));
++		}
++		data.SetSize(pos + 1);
++		data[pos++] = (BYTE)out.size();
++	}
++	data.SetSize(pos + out.size());
++	memcpy(data.GetPointer() + pos, &out[0], out.size());
++}
++
++static PASN_OctetString BuildAvayaLoginAccepted(const PString & ext)
++{
++	const PINDEX buttonStart = 69, buttonEnd = 102;	// position in the captured message
++	PBYTEArray data(CCMS_loginAccepted_1000, buttonStart);
++	AppendAvayaButtons(data, ext, true);
++	const PINDEX tail = data.GetSize(), tailLen = sizeof(CCMS_loginAccepted_1000) - buttonEnd;
++	data.SetSize(tail + tailLen);
++	memcpy(data.GetPointer() + tail, CCMS_loginAccepted_1000 + buttonEnd, tailLen);
++	// station type we claim the phone is administered as (default 238 = 1608)
++	data[data.GetSize() - 2] = (BYTE)GkConfig()->GetInteger(ProxySection, "AvayaSetType", 238);
++	// what is attached to the phone: 0x60 is the display and coverage module of the captured message.
++	// With buttons for an SBM24 a 9670G accepts 0 and refuses 0xf0. The config needs it as a decimal number.
++	const bool hasModule = GkConfig()->GetAllKeyValues("AvayaModuleLabels").GetSize() > 0;
++	data[data.GetSize() - 1] = (BYTE)GkConfig()->GetInteger(ProxySection, "AvayaEquipment", hasModule ? 0 : 0x60);
++	// for testing what the phone enables: primary flags and generic options
++	data[data.GetSize() - 27] = (BYTE)GkConfig()->GetInteger(ProxySection, "AvayaPrimaryFlags", 0x50);
++	data[data.GetSize() - 24] = (BYTE)GkConfig()->GetInteger(ProxySection, "AvayaGenericOptions", 0);
++	{
++		PString hex;
++		for (PINDEX i = 0; i < data.GetSize(); ++i)
++			hex += PString(PString::Printf, "%02x", (unsigned)data[i]);
++		PTRACE(1, "CCMS\tLogin accepted, sending " << hex);
++	}
++	return PASN_OctetString((const char *)(const BYTE *)data, data.GetSize());
++}
++
++static PASN_OctetString BuildAvayaSwitchInfoResponse(const PString & ext)
++{
++	PBYTEArray data(CCMS_switchInfoResponse_1000_Complete, 2);
++	AppendAvayaButtons(data, ext, false);
++	return PASN_OctetString((const char *)(const BYTE *)data, data.GetSize());
++}
++
++// Phones with "Time to Service" support (96xx from 1.2.1, 46xx from 2.8) don't open the CCMS signaling connection.
++// They listen on their call signal port, wait for the switch to connect and then send the CCMS Setup over that connection.
++// Until this happens they only show "Connecting".
++class AvayaSignalingJob : public Job {
++public:
++	AvayaSignalingJob(const H225_EndpointIdentifier & id, CallRec * staleCCMS, bool now)
++		: m_id(id), m_staleCCMS(staleCCMS), m_now(now) { SetName("AvayaSignaling"); }
++	virtual void Run();
++
++	// start a connection attempt, unless the phone has a CCMS connection or an attempt is already running
++	static void Start(const endptr & ep, bool newRegistration, bool now);
++
++private:
++	bool HasCCMS(const endptr & ep) const { return ep->HasCCMSConnection() && ep->GetCCMS() != m_staleCCMS; }
++
++	static PMutex m_activeMutex;
++	static std::set<PString> m_active;	// endpoint IDs with a running job
++	H225_EndpointIdentifier m_id;
++	CallRec * m_staleCCMS;	// only compared, never used
++	bool m_now;
++};
++
++PMutex AvayaSignalingJob::m_activeMutex;
++std::set<PString> AvayaSignalingJob::m_active;
++
++void AvayaSignalingJob::Start(const endptr & ep, bool newRegistration, bool now)
++{
++	if (!ep || !ep->IsAvaya() || !GkConfig()->GetBoolean(ProxySection, "AvayaConnectToPhone", true))
++		return;
++	// a phone that registers from scratch has lost its old connection, even if we haven't noticed, yet
++	CallRec * stale = newRegistration ? ep->GetCCMS() : NULL;
++	if (!newRegistration && ep->HasCCMSConnection())
++		return;
++	{
++		PWaitAndSignal lock(m_activeMutex);
++		if (!m_active.insert(ep->GetEndpointIdentifier().GetValue()).second)
++			return;
++	}
++	(new AvayaSignalingJob(ep->GetEndpointIdentifier(), stale, now))->Execute();
++}
++
++void AvayaSignalingJob::Run()
++{
++	// give the RCF time to arrive and phones that connect themselves a chance to do so
++	static const int delays[] = { 1000, 3000, 10000 };
++	for (int i = 0; i < 3 && !IsGatekeeperShutdown(); ++i) {
++		if (i > 0 || !m_now)
++			PThread::Sleep(delays[i]);
++		PIPSocket::Address ip;
++		WORD port = 0;
++		{
++			// don't keep the endpoint locked while waiting for the phone
++			const endptr ep = RegistrationTable::Instance()->FindByEndpointId(m_id);
++			if (!ep || HasCCMS(ep))
++				break;
++			if (!GetIPAndPortFromTransportAddr(ep->GetCallSignalAddress(), ip, port))
++				break;
++		}
++		PTRACE(1, "CCMS\tConnecting to phone at " << AsString(ip, port) << ", attempt " << (i + 1));
++		CallSignalSocket * socket = new CallSignalSocket();
++		socket->SetPort(port);
++		if (!socket->Connect(ip)) {
++			PTRACE(1, "CCMS\tPhone at " << AsString(ip, port) << " doesn't accept the connection");
++			delete socket;
++			continue;
++		}
++		PTRACE(1, "CCMS\tConnected to phone at " << AsString(ip, port) << ", waiting for its Setup");
++		socket->Dispatch();	// hands the socket to a handler or deletes it
++	}
++	const endptr ep = RegistrationTable::Instance()->FindByEndpointId(m_id);
++	PTRACE(1, "CCMS\tPhone " << m_id.GetValue() << ((ep && HasCCMS(ep)) ? " has" : " has NO") << " signaling connection");
++	if (ep && HasCCMS(ep))
++		GkStatus::Instance()->SignalStatus("AvayaConnected|" + m_id.GetValue() + "\r\n", STATUS_TRACE_LEVEL_CDR);
++	PWaitAndSignal lock(m_activeMutex);
++	m_active.erase(m_id.GetValue());
++}
++
++} // anonymous namespace
++
++void EnsureAvayaSignaling(const endptr & ep, bool newRegistration, bool now)
++{
++	AvayaSignalingJob::Start(ep, newRegistration, now);
++}
++
+ template<> bool RasPDU<H225_NonStandardMessage>::Process()
+ {
+ 	/* Avaya hack NSM */
+@@ -1868,15 +2064,13 @@
+ 			H225_TransportAddress _peerAddress = SocketToH225TransportAddr(m_msg->m_peerAddr, m_msg->m_peerPort);
+ 			endptr ep;
+ 			ep = RegistrationTable::Instance()->FindBySignalAdrIgnorePort(_peerAddress);
++			EnsureAvayaSignaling(ep);
+ 			if (ep && ep->IsAvaya()) {
+ 				H225_ArrayOf_AliasAddress aliases = ep->GetAliases();
+ 				if (aliases.GetSize()) {
+ 					PString alias = AsString(aliases[0], false);
+-					if (alias.GetLength() == 4) {
+-						unsigned char CCMS_switchInfoResponse_Current[sizeof(CCMS_switchInfoResponse_1000_Complete)];
+-						memcpy(CCMS_switchInfoResponse_Current, CCMS_switchInfoResponse_1000_Complete, sizeof(CCMS_switchInfoResponse_1000_Complete));
+-						memcpy(&CCMS_switchInfoResponse_Current[8], (const unsigned char *) alias, 4);
+-						nsm.m_nonStandardData.m_data = PASN_OctetString((const char *) CCMS_switchInfoResponse_Current, sizeof(CCMS_switchInfoResponse_1000_Complete));
++					if (IsAvayaLogin(alias)) {
++						nsm.m_nonStandardData.m_data = BuildAvayaSwitchInfoResponse(alias);
+ 						bSend = true;
+ 					}
+ 				}
+@@ -2544,6 +2738,9 @@
+ 
+ 			// endpoint was already registered
+ 			ep->Update(m_msg->m_recvRAS);
++#ifdef HAS_AVAYA_SUPPORT
++			EnsureAvayaSignaling(ep);
++#endif
+ 			if (bSendReply) {
+ 				BuildRCF(ep);
+ 				H225_RegistrationConfirm & rcf = m_msg->m_replyRAS;
+@@ -2783,8 +2980,15 @@
+                             ep->Unregisterpreempt(1);   // Unregistered by high priority
+ 						else if (preempt)
+                             ep->Unregisterpreempt(2);   // Unregistered by preempt notification
+-						else
+-                            ep->Unregister();
++						else {
++#ifdef HAS_AVAYA_SUPPORT
++							// a rebooted Avaya phone re-registers from the same IP: an URQ would arrive
++							// ahead of the RCF it is waiting for
++							PIPSocket::Address oldIP;
++							if (!(ep->IsAvaya() && GetIPFromTransportAddr(ep->GetRasAddress(), oldIP) && oldIP == rx_addr))
++#endif
++								ep->Unregister();
++						}
+ 
+ 						EndpointTbl->RemoveByEndptr(ep);
+ 					} else {
+@@ -2997,12 +3201,8 @@
+ 					if (request.m_terminalAlias.GetSize()) {
+ 						PString ext = AsString(request.m_terminalAlias[0], false);
+ 						PTRACE(5, "RRQ\tAvaya: EXT " + ext);
+-						unsigned char CCMS_loginAccepted_Current[sizeof(CCMS_loginAccepted_1000)];
+-						memcpy(CCMS_loginAccepted_Current, CCMS_loginAccepted_1000, sizeof(CCMS_loginAccepted_1000));
+-						if (ext.GetLength() == 4) {
+-							memcpy(&CCMS_loginAccepted_Current[76], (const unsigned char *) ext, 4);
+-							memcpy(&CCMS_loginAccepted_Current[84], (const unsigned char *) ext, 4);
+-							rcf.m_nonStandardData.m_data = PASN_OctetString((const char *) CCMS_loginAccepted_Current, sizeof(CCMS_loginAccepted_1000));
++						if (IsAvayaLogin(ext)) {
++							rcf.m_nonStandardData.m_data = BuildAvayaLoginAccepted(ext);
+ 						} else bAvayaHack = false;
+ 					} else bAvayaHack = false;
+ 				} else bAvayaHack = false;
+@@ -3250,6 +3450,7 @@
+ 				rcf.RemoveOptionalField(H225_RegistrationConfirm::e_supportsAdditiveRegistration);
+ 
+ 			PTRACE(5, "RCF\tAvaya: Confirmation fulfilled");
++			EnsureAvayaSignaling(ep, true);
+ 		}
+ #endif
+ 
+@@ -3631,6 +3832,16 @@
+ 		}
+ 	}
+ 
++#ifdef HAS_AVAYA_SUPPORT
++	// off-hook without a signaling connection: the phone asks us to connect, there is no regular call to admit
++	if (RequestingEP->IsAvaya() && !RequestingEP->HasCCMSConnection() && GkConfig()->GetBoolean(ProxySection, "AvayaConnectToPhone", true)) {
++		PTRACE(1, "CCMS\tPhone requests a signaling connection");
++		EnsureAvayaSignaling(RequestingEP, false, true);
++		RasSrv->SendRIP(request.m_requestSeqNum, 10000, m_msg->m_peerAddr, m_msg->m_peerPort, RequestingEP->GetH235Authenticators().operator->());
++		return false;
++	}
++#endif
++
+ 	if (RasSrv->IsRedirected(H225_RasMessage::e_admissionRequest) && !answer) {
+ 		PTRACE(1, "RAS\tWarning: Exceed call limit!!");
+         CallRec dummyCall(*this, 0, destinationString); // dummy call object so accounting variables can be filled
+--- a/RasTbl.cxx
++++ b/RasTbl.cxx
+@@ -123,7 +123,7 @@
+ 	m_registrationPriority(0), m_registrationPreemption(false),
+     m_epnattype(NatUnknown),
+ #ifdef HAS_AVAYA_SUPPORT
+-    m_hookstate(hsUnknown), m_ccmsCall(NULL), m_nextcrv(32767),
++    m_hookstate(hsUnknown), m_ccmsCall(NULL), m_ccmsSocket(NULL), m_nextcrv(32767),
+ #endif
+ 											m_usesH46023(false), m_H46024(GkConfig()->GetBoolean(RoutedSec, "H46023PublicIP", false)),
+ 	m_H46024a(false), m_H46024b(false), m_natproxy(GkConfig()->GetBoolean(proxysection, "ProxyForNAT", false)),
+@@ -1278,6 +1278,193 @@
+ }
+ 
+ #ifdef HAS_AVAYA_SUPPORT
++// protects m_ccmsSocket in all endpoints, the socket can't be deleted while this is locked
++static PMutex g_ccmsSocketMutex;
++
++void EndpointRec::SetCCMSSocket(CallSignalSocket * socket)
++{
++	PWaitAndSignal lock(g_ccmsSocketMutex);
++	m_ccmsSocket = socket;
++}
++
++void EndpointRec::OnCCMSSocketDeleted(const CallSignalSocket * socket)
++{
++	PWaitAndSignal lock(g_ccmsSocketMutex);
++	if (m_ccmsSocket != socket)
++		return;	// the phone already has a new connection
++	m_ccmsSocket = NULL;
++	if (m_ccmsCall)
++		m_ccmsCall->SetSocket(NULL, NULL);
++}
++
++void EndpointRec::SetAvayaPendingNumber(const PString & number)
++{
++	PWaitAndSignal lock(m_usedLock);
++	m_avayaPendingNumber = number;
++	m_avayaPendingNumber.MakeUnique();
++	m_avayaPendingTime = time(NULL);
++	TakeAvayaTypedAhead();	// this number replaces what was typed
++}
++
++PString EndpointRec::TakeAvayaPendingNumber()
++{
++	const int maxAge = 5;	// seconds
++	PWaitAndSignal lock(m_usedLock);
++	PString number = (time(NULL) - m_avayaPendingTime <= maxAge) ? m_avayaPendingNumber : PString();
++	number.MakeUnique();
++	m_avayaPendingNumber = PString();
++	return number;
++}
++
++// Keys pressed while the handset is down don't open the line, but the phone saves them in front of the number dialled next:
++// 4 with the handset down, then 25, ends up in its call log as 425. Kept when a phone logs in again.
++static PMutex g_avayaTypedMutex;
++static std::map<std::string, std::string> g_avayaTyped;	// what the phone saved, what was dialled
++static std::string g_avayaEarlyKeys, g_avayaDialledKeys;
++static bool g_avayaLineOpen = false, g_avayaDialling = false;
++static time_t g_avayaTypedTime = 0;
++static std::string g_avayaAhead;	// typed while the line is opening
++static time_t g_avayaAheadTime = 0;
++
++void EndpointRec::OnAvayaKey(char key)
++{
++	const int maxPause = 4;	// seconds between the digits of one number, the switching engine waits 3
++	const size_t maxTyped = 500;
++	PWaitAndSignal lock(g_avayaTypedMutex);
++	if (key == '#')	// ends dialling, GetAvayaDialled() is asked without it
++		return;
++	const time_t now = time(NULL);
++	if (!g_avayaLineOpen) {
++		g_avayaEarlyKeys += key;
++		return;
++	}
++	if (!g_avayaDialling || (!g_avayaDialledKeys.empty() && now - g_avayaTypedTime > maxPause)) {
++		g_avayaDialling = false;	// keys for a menu, during the call
++		return;
++	}
++	g_avayaTypedTime = now;
++	g_avayaDialledKeys += key;
++	if (g_avayaEarlyKeys.empty())
++		return;
++	if (g_avayaTyped.size() >= maxTyped)
++		g_avayaTyped.clear();
++	g_avayaTyped[g_avayaEarlyKeys + g_avayaDialledKeys] = g_avayaDialledKeys;
++}
++
++void EndpointRec::OnAvayaLine(bool open)
++{
++	PWaitAndSignal lock(g_avayaTypedMutex);
++	if (!open)
++		g_avayaEarlyKeys.clear();
++	g_avayaDialledKeys.clear();
++	g_avayaLineOpen = g_avayaDialling = open;
++	const int maxAge = 5;	// seconds
++	if (!open || time(NULL) - g_avayaAheadTime > maxAge)
++		g_avayaAhead.clear();
++	// these keys are dialled after all, so only the ones before them are extra
++	std::string typed;
++	for (size_t i = 0; i < g_avayaAhead.size(); ++i)
++		if (g_avayaAhead[i] != '#')
++			typed += g_avayaAhead[i];
++	if (typed.empty() || typed.size() > g_avayaEarlyKeys.size()
++		|| g_avayaEarlyKeys.compare(g_avayaEarlyKeys.size() - typed.size(), typed.size(), typed) != 0)
++		return;
++	g_avayaEarlyKeys.erase(g_avayaEarlyKeys.size() - typed.size());
++	g_avayaDialledKeys = typed;
++	g_avayaTypedTime = time(NULL);
++	if (!g_avayaEarlyKeys.empty())
++		g_avayaTyped[g_avayaEarlyKeys + typed] = typed;
++}
++
++bool EndpointRec::OpenAvayaLine()
++{
++	static const BYTE openSpeaker[] = { 0x89 };
++	const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
++	if (GetHook() == hsOffhook || CallTable::Instance()->FindBySignalAdr(GetCallSignalAddress()))
++		return false;
++	if (now - m_avayaOpening.load() < std::chrono::seconds(2))
++		return true;	// sent already
++	m_avayaOpening = now;
++	m_avayaIgnoreOffhook = std::chrono::steady_clock::time_point();
++	PTRACE(1, "CCMS\tOpening the speaker");
++	return SendCCMS(PBYTEArray(openSpeaker, sizeof(openSpeaker)));
++}
++
++void EndpointRec::TypeAvayaAhead(char key)
++{
++	const int maxPause = 5;	// seconds, older keys are from a line that didn't open
++	PWaitAndSignal lock(g_avayaTypedMutex);
++	const time_t now = time(NULL);
++	if (now - g_avayaAheadTime > maxPause)
++		g_avayaAhead.clear();
++	g_avayaAheadTime = now;
++	g_avayaAhead += key;
++}
++
++void EndpointRec::ShowAvayaText(const PString & text)
++{
++	const PINDEX maxText = 14;	// 0xaN: N bytes follow, the first is the display command
++	for (PINDEX n = 0; n < text.GetLength(); n += maxText) {
++		const PString part = text.Mid(n, maxText);
++		PBYTEArray show(2 + part.GetLength());
++		show[0] = (BYTE)(0xa1 + part.GetLength());
++		show[1] = 0xe3;
++		memcpy(show.GetPointer() + 2, (const char *)part, part.GetLength());
++		SendCCMS(show);
++		PThread::Sleep(1);
++	}
++}
++
++bool EndpointRec::HasAvayaTypedAhead()
++{
++	PWaitAndSignal lock(g_avayaTypedMutex);
++	return !g_avayaAhead.empty();
++}
++
++PString EndpointRec::TakeAvayaTypedAhead()
++{
++	PWaitAndSignal lock(g_avayaTypedMutex);
++	const PString typed(g_avayaAhead.c_str());
++	g_avayaAhead.clear();
++	return typed;
++}
++
++PString EndpointRec::GetAvayaDialled(const PString & saved)
++{
++	PWaitAndSignal lock(g_avayaTypedMutex);
++	const std::map<std::string, std::string>::const_iterator t = g_avayaTyped.find((const char *)saved);
++	if (t == g_avayaTyped.end())
++		return saved;
++	PTRACE(1, "CCMS\t" << saved << " has keys from before the line was open, dialling " << t->second);
++	return PString(t->second.c_str());
++}
++
++bool EndpointRec::SendCCMS(const PBYTEArray & body)
++{
++	const PINDEX headerLen = 4;
++	PBYTEArray ccms(headerLen + body.GetSize());
++	ccms[0] = (BYTE)(ccms.GetSize());
++	ccms[1] = 0x38;
++	ccms[2] = 0x11;
++	ccms[3] = 0x20;
++	memcpy(ccms.GetPointer() + headerLen, (const BYTE *)body, body.GetSize());
++
++	PWaitAndSignal lock(g_ccmsSocketMutex);
++	if (!m_ccmsSocket)
++		return false;
++	Q931 q931;
++	PBYTEArray buffer;
++	m_ccmsSocket->BuildInformationPDU(q931, true, ccms, ccms.GetSize(), 1 | 0x8000u);
++	q931.Encode(buffer);
++	return m_ccmsSocket->TransmitData(buffer);
++}
++
++bool EndpointRec::HasCCMSConnection() const
++{
++	PWaitAndSignal lock(g_ccmsSocketMutex);
++	return m_ccmsCall && m_ccmsSocket && m_ccmsSocket->IsOpen();
++}
++
+ bool EndpointRec::SendCCMSUpdate()
+ {
+ 	if (m_pollCount <= 0)
+@@ -1303,6 +1490,7 @@
+ 	PBYTEArray	lBuffer;
+ 	Q931	newq931;
+ 
++	m_avayaPolled = time(NULL);
+ 	css->BuildInformationPDU(newq931, true, CCMS_vdtUpdate_switchHookInquiry, sizeof(CCMS_vdtUpdate_switchHookInquiry));
+ 	newq931.Encode(lBuffer);
+ 	css->TransmitData(lBuffer);
+@@ -2652,6 +2840,32 @@
+ 	EndpointList.clear();
+ }
+ 
++#ifdef HAS_AVAYA_SUPPORT
++unsigned RegistrationTable::SendToAvayaPhones(const PBYTEArray & body)
++{
++	unsigned sent = 0;
++	ReadLock lock(listLock);
++	for (const_iterator i = EndpointList.begin(); i != EndpointList.end(); ++i)
++		if ((*i)->IsAvaya() && (*i)->SendCCMS(body))
++			++sent;
++	return sent;
++}
++
++void RegistrationTable::OpenAvayaLines()
++{
++	std::list<endptr> phones;
++	{
++		ReadLock lock(listLock);
++		for (const_iterator i = EndpointList.begin(); i != EndpointList.end(); ++i)
++			if ((*i)->IsAvaya())
++				phones.push_back(endptr(*i));
++	}
++	// without the lock, this looks into the call table
++	for (std::list<endptr>::iterator p = phones.begin(); p != phones.end(); ++p)
++		(*p)->OpenAvayaLine();
++}
++#endif
++
+ void RegistrationTable::CheckEndpoints()
+ {
+ 	PTime now;
+@@ -2719,7 +2933,10 @@
+                 Iter = EndpointList.erase(Iter);
+                 --regSize;
+                 PTRACE(2, "Endpoint (Avaya) " << ep->GetEndpointIdentifier().GetValue() << " expired");
+-            } else ++Iter;
++            } else {
++                EnsureAvayaSignaling(endptr(ep));	// reconnect to phones that have lost their signaling connection
++                ++Iter;
++            }
+         }
+ #endif // HAS_AVAYA_SUPPORT
+ 	}
+@@ -6507,6 +6724,15 @@
+ 	}
+ }
+ 
++#ifdef HAS_AVAYA_SUPPORT
++void CallTable::EndAvayaConsulting()
++{
++	ReadLock lock(listLock);
++	for (iterator Iter = CallList.begin(); Iter != CallList.end(); ++Iter)
++		(*Iter)->SetAvayaConsulting(false);
++}
++#endif
++
+ void CallTable::PrintCurrentCalls(USocket *client, bool verbose) const
+ {
+ 	PString msg = "CurrentCalls\r\n";
+--- a/SoftPBX.cxx
++++ b/SoftPBX.cxx
+@@ -250,6 +250,40 @@
+ 	GkStatus::Instance()->SignalStatus(msg + "\r\n");
+ }
+ 
++// send a CCMS message to all registered Avaya phones
++void SoftPBX::AvayaSend(const PString & hex)
++{
++	PBYTEArray body(hex.GetLength() / 2);
++	for (PINDEX i = 0; i < body.GetSize(); ++i)
++		body[i] = (BYTE)hex.Mid(2 * i, 2).AsUnsigned(16);
++	const unsigned sent = RegistrationTable::Instance()->SendToAvayaPhones(body);
++	PString msg(PString::Printf, "Sent to %u phone(s).", sent);
++	PTRACE(1, "CCMS\tSending " << hex << ": " << msg);
++	GkStatus::Instance()->SignalStatus(msg + "\r\n");
++}
++
++// open the speaker of the Avaya phones that are free
++void SoftPBX::AvayaLogout(const PString & ip, unsigned reason)
++{
++	H225_TransportAddress addr;
++	GetTransportAddress(ip, (WORD)GkConfig()->GetInteger("EndpointSignalPort", GK_DEF_ENDPOINT_SIGNAL_PORT), addr);
++	endptr ep = RegistrationTable::Instance()->FindBySignalAdrIgnorePort(addr);
++	if (!ep || !ep->IsAvaya()) {
++		GkStatus::Instance()->SignalStatus("No Avaya phone at " + ip + "\r\n");
++		return;
++	}
++	PTRACE(2, "GK\tSoftPBX: AvayaLogout " << ip << " reason " << reason);
++	DisconnectEndpoint(ep);
++	ep->LogOut((H225_UnregRequestReason::Choices)reason);
++	RegistrationTable::Instance()->RemoveByEndptr(ep);
++	GkStatus::Instance()->SignalStatus("Phone " + ip + " logged out\r\n");
++}
++
++void SoftPBX::AvayaOpen()
++{
++	RegistrationTable::Instance()->OpenAvayaLines();
++}
++
+ // disconnect all calls on this IP[:port]
+ void SoftPBX::DisconnectIp(const PString & Ip)
+ {
+--- a/gk.cxx
++++ b/gk.cxx
+@@ -499,6 +499,12 @@
+ #ifdef HAS_AVAYA_SUPPORT
+ 	{ "Proxy", "AsteriskGWID" },
+ 	{ "Proxy", "AsteriskGWDN" },
++	{ "Proxy", "AvayaDialDone" },
++	{ "Proxy", "AvayaEquipment" },
++	{ "Proxy", "AvayaGenericOptions" },
++	{ "Proxy", "AvayaHoldLamp" },
++	{ "Proxy", "AvayaPrimaryFlags" },
++	{ "Proxy", "AvayaSetType" },
+ #endif
+ 	{ "Proxy", "CachePortDetection" },
+ 	{ "Proxy", "CachePortDetectionDuration" },
+@@ -997,6 +1003,11 @@
+ 	// NOTE remember to add new switches in GkStatus::Auth to IsAuthSwitch() (GkStatus.cxx)
+ 	{ "GkStatus::Auth", "*" },
+ 	{ "H225toQ931", "*" },
++	{ "AvayaButtonLabels", "*" },
++	{ "AvayaButtonTypes", "*" },
++	{ "AvayaModuleLabels", "*" },
++	{ "AvayaModuleTypes", "*" },
++	{ "AvayaButtons", "*" },
+ 	{ "ModeSelection", "*" },
+ 	{ "ModeVendorSelection", "*" },
+ 	{ "NATedEndpoints", "*" },
+--- a/GkStatus.h
++++ b/GkStatus.h
+@@ -122,6 +122,12 @@
+ 		e_PrintCurrentCallsPorts,
+ 		e_Find,                        /// find an endpoint
+ 		e_FindVerbose,
++		e_AvayaSend,                   /// send a CCMS message to all Avaya phones
++		e_AvayaLines,                  /// more than one call: what the feature buttons do, and the line in use
++		e_AvayaSilent,                 /// no ring sound for the next seconds, for a ring played another way
++		e_AvayaLogout,                 /// log a phone out for a given reason
++		e_AvayaBack,                   /// no Avaya phone is calling a third party any more
++		e_AvayaOpen,                   /// open the speaker of the Avaya phones that are free
+ 		e_DisconnectIp,                /// disconnect a call by endpoint IP number
+ 		e_DisconnectAlias,             /// disconnect a call by endpoint alias
+ 		e_DisconnectCall,              /// disconnect a call by call number
+--- a/ProxyChannel.h
++++ b/ProxyChannel.h
+@@ -515,6 +515,7 @@
+     void AbortLogicalChannel(short session);
+ 
+ #ifdef HAS_AVAYA_SUPPORT
++	bool IsAvayaCCMS() const;
+ 	PString	GetAvayaKeypad() const { return m_Avaya_Keypad; }
+ 	void SetAvayaKeypad(PString pad) { m_Avaya_Keypad = pad; }
+ #endif
+@@ -626,6 +627,7 @@
+     WORD peerPort;
+ #ifdef HAS_AVAYA_SUPPORT
+ 	WORD localPort;
++	H225_EndpointIdentifier m_ccmsEndpointId;	// endpoint that uses this socket as CCMS signaling connection
+ #endif
+ 
+ private:
+--- a/RasSrv.h
++++ b/RasSrv.h
+@@ -37,6 +37,11 @@
+ template <class> class H225SignalingMsg;
+ typedef H225SignalingMsg<H225_Setup_UUIE> SetupMsg;
+ 
++#ifdef HAS_AVAYA_SUPPORT
++// connect to the signaling port of an Avaya phone if it is registered, but has no CCMS connection
++void EnsureAvayaSignaling(const endptr & ep, bool newRegistration = false, bool now = false);
++#endif
++
+ class RasListener;
+ class GkInterface;
+ class GkAcctLoggerList;
+--- a/RasTbl.h
++++ b/RasTbl.h
+@@ -14,6 +14,8 @@
+ #ifndef RASTBL_H
+ #define RASTBL_H "@(#) $Id$"
+ 
++#include <atomic>
++#include <chrono>
+ #include <list>
+ #include <map>
+ #include <string>
+@@ -190,6 +192,7 @@
+ 	virtual EndpointRec *Unregisterpreempt(int type);
+ 	virtual EndpointRec *Reregister();
+ 	virtual EndpointRec *Unregister();
++	void LogOut(H225_UnregRequestReason::Choices reason) { SendURQ(reason, 0); }
+ 	virtual EndpointRec *UnregisterWithAlternate(H225_ArrayOf_AlternateGK * setAlternate);
+ 	virtual EndpointRec *Expired();
+ 
+@@ -375,6 +378,35 @@
+ 	// Avaya hack
+ 	CallRec* GetCCMS() const { return m_ccmsCall; }
+ 	void SetCCMS(CallRec* addr) { m_ccmsCall = addr; }
++	// remember the socket of the CCMS signaling connection, must be cleared before the socket is deleted
++	void SetCCMSSocket(CallSignalSocket * socket);
++	void OnCCMSSocketDeleted(const CallSignalSocket * socket);
++	// true if the CCMS signaling connection is up
++	bool HasCCMSConnection() const;
++	/// the phone opens its line for every button that looks like a line: close it again when the button wasn't for a call
++	void IgnoreNextAvayaOffhook() { m_avayaIgnoreOffhook = std::chrono::steady_clock::now(); }
++	bool IsAvayaOffhookIgnored() const { return std::chrono::steady_clock::now() - m_avayaIgnoreOffhook.load() < std::chrono::milliseconds(700); }
++	/// number to dial when the phone's line opens, forgotten after a few seconds
++	void SetAvayaPendingNumber(const PString & number);
++	PString TakeAvayaPendingNumber();
++	/// the phone saves keys pressed before its line was open as part of the number dialled next, these undo that
++	static void OnAvayaKey(char key);
++	static void OnAvayaLine(bool open);
++	static PString GetAvayaDialled(const PString & saved);
++	/// open the phone's speaker, true if it is opening. Never with a call up or ringing: the same code would answer it
++	bool OpenAvayaLine();
++	void OnAvayaLineOpened() { m_avayaOpening = std::chrono::steady_clock::time_point(); }
++	/// keys typed while the line is opening are kept until the switching engine listens
++	static void TypeAvayaAhead(char key);
++	static bool HasAvayaTypedAhead();
++	static PString TakeAvayaTypedAhead();
++	/// Text at the cursor of the phone's display. It stops the phone from showing the keys itself,
++	/// so while a number is typed the next keys have to be shown the same way.
++	void ShowAvayaText(const PString & text);
++	void SetAvayaShowKeys(bool show) { m_avayaShowKeys = show; }
++	bool IsAvayaShowKeys() const { return m_avayaShowKeys; }
++	/// send a CCMS message, the length and the address are added here
++	bool SendCCMS(const PBYTEArray & body);
+ 	WORD GetNextCRV();
+ 	enum HookStates {
+ 		hsUnknown,
+@@ -383,6 +415,7 @@
+        };
+ 
+ 	void SetHook(int hook_state) { m_hookstate = (enum HookStates) hook_state; }
++	bool IsAvayaPollAnswer() const { return time(NULL) - m_avayaPolled < 10; }	// SendCCMSUpdate() has just asked for the hook state
+ 	int GetHook() const { return (int)m_hookstate; }
+ 	PString GetHookString() const;
+ #endif
+@@ -467,6 +500,13 @@
+ 	// Avaya hack
+ 	HookStates m_hookstate;		// current hook state of endpoint
+ 	CallRec* m_ccmsCall;		// reference to relative CallRec with CCMS
++	CallSignalSocket * m_ccmsSocket;	// socket of the CCMS signaling connection
++	PString m_avayaPendingNumber;
++	std::atomic<std::chrono::steady_clock::time_point> m_avayaIgnoreOffhook{std::chrono::steady_clock::time_point()};
++	std::atomic<time_t> m_avayaPolled{0};
++	time_t m_avayaPendingTime = 0;
++	std::atomic<bool> m_avayaShowKeys{false};
++	std::atomic<std::chrono::steady_clock::time_point> m_avayaOpening{std::chrono::steady_clock::time_point()};
+ 	WORD m_nextcrv;				// next available CRV for AsteriskGW
+ #endif
+ 
+@@ -647,6 +687,19 @@
+ 	void ClearTable();
+ 	void UpdateTable();
+ 	void CheckEndpoints();
++#ifdef HAS_AVAYA_SUPPORT
++	/// returns the number of phones the CCMS message was sent to
++	unsigned SendToAvayaPhones(const PBYTEArray & body);
++	/// opens the speaker of the phones that are free
++	void OpenAvayaLines();
++	void SetAvayaSilent(unsigned seconds) { m_avayaSilentUntil = std::chrono::steady_clock::now() + std::chrono::seconds(seconds); }
++	// several lines, kept by avaya-helper: how far feature buttons go to it instead of the switching engine, and the line in use
++	enum AvayaLinesMode { AvayaOneCall, AvayaMoreCalls, AvayaInConference };
++	void SetAvayaLines(unsigned mode, unsigned line) { m_avayaLinesMode = mode; m_avayaLine = line; }
++	unsigned GetAvayaLinesMode() const { return m_avayaLinesMode; }
++	unsigned GetAvayaLine() const { return m_avayaLine; }
++	bool IsAvayaSilent() const { return std::chrono::steady_clock::now() < m_avayaSilentUntil.load(); }
++#endif
+ 
+ 	// handle remote closing of a NAT socket
+ 	void OnNATSocketClosed(CallSignalSocket * s);
+@@ -673,6 +726,8 @@
+ 	PINDEX Size() const { return regSize; }
+ 
+ private:
++	std::atomic<unsigned> m_avayaLinesMode{AvayaOneCall}, m_avayaLine{0};
++	std::atomic<std::chrono::steady_clock::time_point> m_avayaSilentUntil{std::chrono::steady_clock::time_point()};
+ 
+ 	endptr InternalInsertEP(H225_RasMessage &);
+ 	endptr InternalInsertOZEP(H225_RasMessage &, H225_LocationConfirm &);
+@@ -787,6 +842,15 @@
+ 		ReleasedByCallee
+ 	};
+ 
++#ifdef HAS_AVAYA_SUPPORT
++	/// the Avaya phone put this call on hold
++	void SetAvayaHeld(bool held) { m_avayaHeld = held; }
++	bool IsAvayaHeld() const { return m_avayaHeld; }
++	/// the Avaya phone is calling a third party for a transfer or conference
++	void SetAvayaConsulting(bool consulting) { m_avayaConsulting = consulting; }
++	bool IsAvayaConsulting() const { return m_avayaConsulting; }
++#endif
++
+ 	/// build a new call record from the received ARQ message
+ 	CallRec(
+ 		/// ARQ with call information
+@@ -1773,6 +1837,10 @@
+ 
+ 	PBYTEArray m_radiusClass;
+ 	bool m_proceedingSent;
++#ifdef HAS_AVAYA_SUPPORT
++	std::atomic<bool> m_avayaHeld{false};
++	std::atomic<bool> m_avayaConsulting{false};
++#endif
+ 	bool m_rtpInactivityDetected;	// set by the RTP inactivity check, the call is terminated by CallTable::CheckCalls()
+ #ifdef HAS_H46018
+ 	/// processed Setup data ready to be sent to the callee (for H.460.18)
+@@ -1909,6 +1977,11 @@
+ 	/// @return	True to log accounting for each call leg
+ 	bool SingleFailoverCDR() const { return m_singleFailoverCDR; }
+ 
++#ifdef HAS_AVAYA_SUPPORT
++	/// the Avaya phones are back from calling a third party
++	void EndAvayaConsulting();
++#endif
++
+ private:
+ 	template<class F> callptr InternalFind(const F & FindObject) const
+ 	{
+--- a/SoftPBX.h
++++ b/SoftPBX.h
+@@ -41,6 +41,9 @@
+ 	void DisconnectAll();
+ 	void DisconnectCall(unsigned CallNumber);
+ 	void DisconnectCallId(const PString & CallId);
++	void AvayaSend(const PString & hex);
++	void AvayaOpen();
++	void AvayaLogout(const PString & ip, unsigned reason);
+ 	void DisconnectIp(const PString & Ip);
+ 	void DisconnectAlias(const PString & Alias);
+ 	void DisconnectEndpoint(const PString & Id);
