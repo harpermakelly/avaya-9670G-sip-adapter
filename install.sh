@@ -69,6 +69,7 @@ U=/opt/avaya-updater
 install -d -m 700 $U /etc/avaya-adapter
 [ settings.env -ef /etc/avaya-adapter/settings.env ] || install -m 600 settings.env /etc/avaya-adapter/settings.env
 if [ "$(cat $U/NUMBER 2>/dev/null || echo 0)" -le "$(cat updater/NUMBER)" ]; then
+	install -m 644 updater/avaya_login.py $U/avaya_login.new; mv $U/avaya_login.new $U/avaya_login.py
 	install -m 755 updater/avaya-updater $U/avaya-updater.new; mv $U/avaya-updater.new $U/avaya-updater
 	install -m 644 updater/{NUMBER,firewall.nft,avaya-firewall.service} $U/
 	# The public half of your own signing key, from tools/make-key.sh. Without it the versions page takes no uploads.

@@ -11,11 +11,9 @@ It is separate from the versions it manages, so it is still there after going ba
   --settings         use the settings in settings-new.env, and go back to the old ones if they don't work
   --back             switch to the version that ran before this one
 """
-import base64
 import contextlib
 import fcntl
 import hashlib
-import hmac
 import html
 import io
 import json
@@ -32,6 +30,9 @@ import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+sys.dont_write_bytecode = True
+import avaya_login  # noqa: E402
+
 HOME = "/opt/avaya-updater"
 VERSIONS = HOME + "/versions"
 STATUS = HOME + "/status.json"
@@ -43,7 +44,6 @@ SETTINGS = CONF + "/settings.env"
 NEW_SETTINGS, OLD_SETTINGS = HOME + "/settings-new.env", HOME + "/settings-old.env"
 SETTINGS_FROM = (2, 0)  # the first version whose settings can be changed from here
 BUTTONS = CONF + "/buttons.json"
-PASSWORD = CONF + "/web-password"
 VERSION_FILE = "/opt/avaya-adapter/version"
 SOURCES = "/opt/avaya-adapter/src"
 INI = "/etc/gnugk/gnugk.ini"
@@ -634,26 +634,28 @@ button{cursor:pointer}button.main{background:var(--accent);border-color:var(--ac
 #dots i:nth-child(2){animation-delay:.2s}#dots i:nth-child(3){animation-delay:.4s}@keyframes dot{0%,60%,100%{opacity:.25;translate:0}30%{opacity:1;translate:0 -4px}}
 @media(prefers-reduced-motion:reduce){@keyframes dot{0%,100%{opacity:.25}50%{opacity:1}}}
 #box p{margin:0}#box{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:16px 0}
+#out{display:block;float:right;margin-top:-32px}
 ul{list-style:none;margin:0;padding:0}li{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:12px 0;border-top:1px solid var(--line)}
 li p{margin:0}li button{white-space:nowrap;flex-shrink:0}form{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}form label{display:grid;gap:4px;align-content:start}form div{grid-column:1/-1}.up{display:flex;gap:8px;flex-wrap:wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:var(--soft)}
 """
 SCRIPT = """
-const $=i=>document.getElementById(i);let running=RUNNING;
+const $=i=>document.getElementById(i);if($('buttons')&&!location.port)$('buttons').href='../'; // behind a web server that has this page at /versions/
+let running=RUNNING;
 const show=(t,bad)=>{$('status').textContent=t;$('status').className=bad?'bad':''};
 const box=(on,p)=>{$('box').className=on?'on':'';if(p==null){$('bar').removeAttribute('value');$('percent').textContent=''}else{$('bar').value=p;$('percent').textContent=p+'%'}
  document.title=on?(p==null?'':p+'% ')+'Installing':'Avaya versions'};
 const lock=on=>document.querySelectorAll('button').forEach(b=>b.disabled=on);
 const send=async(url,body)=>{const r=await fetch(url,{method:'POST',headers:{'X-Avaya':'1'},body});const t=await r.text();if(!r.ok)throw Object.assign(new Error(t),{status:r.status});return t};
-const begin=async v=>{lock(true);try{await send('/apply/'+v);running=true;show('Starting.');box(true,0);$('box').scrollIntoView({block:'center'})}catch(e){show(e.message,true);lock(false)}};
+const begin=async v=>{lock(true);try{await send('apply/'+v);running=true;show('Starting.');box(true,0);$('box').scrollIntoView({block:'center'})}catch(e){show(e.message,true);lock(false)}};
 document.querySelectorAll('[data-version]').forEach(b=>b.onclick=()=>{if(confirm(b.dataset.ask))begin(b.dataset.version)});
 if($('settings'))$('settings').onsubmit=async v=>{v.preventDefault();const d=Object.fromEntries(new FormData($('settings')));
  if(!confirm('Extension '+d.ext+' must exist in FreePBX with this secret. The phone logs in as '+d.login+'. Save and restart now?'))return;
- lock(true);try{await send('/settings',JSON.stringify(d));running=true;show('Starting.');box(true,0);$('box').scrollIntoView({block:'center'})}catch(e){show(e.message,true);$('box').scrollIntoView({block:'center'});lock(false)}};
+ lock(true);try{await send('settings',JSON.stringify(d));running=true;show('Starting.');box(true,0);$('box').scrollIntoView({block:'center'})}catch(e){show(e.message,true);$('box').scrollIntoView({block:'center'});lock(false)}};
 $('upload').onclick=async()=>{const f=$('file').files[0];if(!f)return show('Choose a zip first.',true);lock(true);show('Uploading and checking.');
- try{let v;try{v=await send('/upload',f)}catch(e){if(e.status!==409)throw e;if(!confirm(e.message)){lock(false);return show('Nothing was replaced.')}v=await send('/upload?replace',f)}
+ try{let v;try{v=await send('upload',f)}catch(e){if(e.status!==409)throw e;if(!confirm(e.message)){lock(false);return show('Nothing was replaced.')}v=await send('upload?replace',f)}
   if(confirm('This is version '+v+', and it is genuine and complete. Install it now?'))await begin(v);else location.reload()}
  catch(e){show(e.message,true);lock(false)}};
-setInterval(async()=>{if(!running)return;try{const s=await(await fetch('/status')).json();show(s.text,s.state==='failed');box(s.state==='running',s.percent);
+setInterval(async()=>{if(!running)return;try{const r=await fetch('status');if(r.status===401)return location.reload();const s=await r.json();show(s.text,s.state==='failed');box(s.state==='running',s.percent);
  if(s.state!=='running'){running=false;setTimeout(()=>location.reload(),1500)}}catch(e){show('Waiting for the adapter to answer again.')}},2000);
 if(running){lock(true);box(true)}
 """
@@ -672,7 +674,7 @@ def page(host):
         button = "" if v == now else f'<button data-version="{e(v)}" data-ask="{e(ask)}">{"Go back" if v == before else "Switch"}<span hidden> to {e(v)}</span></button>'
         rows += f'<li><div><p><b>{e(v)}</b> <span class="soft">{state}</span></p><p class="soft">{e(notes)}</p></div>{button}</li>'
     log = (read(LOG, "") or "")[-3000:] if s.get("state") == "failed" else ""
-    buttons = f'<p><a href="http://{e(host)}:{BUTTONS_PORT}/">Buttons page</a></p>' if os.path.exists(f"{UNITS}/avaya-web.service") else ""
+    buttons = f'<p><a id="buttons" href="http://{e(host)}:{BUTTONS_PORT}/">Buttons page</a></p>' if os.path.exists(f"{UNITS}/avaya-web.service") else ""
     form = f"""<h2>Extension and phone login</h2><p class="soft">Make or change the extension in FreePBX first. If FreePBX doesn’t accept it, the old settings come back by themselves.</p>
 <form id="settings" autocomplete="off"><label>Extension in FreePBX<input name="ext" inputmode="numeric" required value="{e(setting('EXT'))}"></label>
 <label>Its secret<input name="secret" type="password" autocomplete="new-password" placeholder="Leave empty to keep it"></label>
@@ -681,6 +683,7 @@ def page(host):
 <div><button class="main">Save and restart</button></div></form>""" if key_of(now or "0.0") >= SETTINGS_FROM else ""
     return f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Avaya versions</title><style>{STYLE}</style><main><h1>Avaya versions</h1>
+<form method="post" action="logout" id="out"><button>Log out</button></form>
 <p class="soft">Version {e(now or "none")} is running.</p>{buttons}
 <div id="box" class="{'on' if running else ''}"><p id="warn">Working on it. The phone will log out and back in.</p>
 <p id="status" role="status" class="{'bad' if s.get('state') == 'failed' else ''}">{e(s.get('text') or 'Nothing has been changed from here yet.')}</p>
@@ -707,21 +710,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def allowed(self):
-        password = (read(PASSWORD, "") or "").encode()
-        kind, _, token = self.headers.get("Authorization", "").partition(" ")
-        try:
-            given = base64.b64decode(token).partition(b":")[2] if kind == "Basic" else b""
-        except ValueError:
-            given = b""
-        if password and hmac.compare_digest(given, password):
-            return True
-        time.sleep(1)
-        self.reply(401, "Password needed", "text/plain", [("WWW-Authenticate", 'Basic realm="Avaya versions"')])
-        return False
-
     def do_GET(self):
-        if not self.allowed():
+        # A page from before 2.26 only understands JSON here. This makes it load again, which shows the login page.
+        out = json.dumps({"state": "ok", "text": "Log in again."}) if self.path == "/status" else avaya_login.LOGGED_OUT
+        if avaya_login.get(self, "Avaya versions") or not avaya_login.allowed(self, out):
             return
         if self.path == "/status":
             s = status()
@@ -729,14 +721,14 @@ class Handler(BaseHTTPRequestHandler):
                 s = {"state": "failed", "text": "The change stopped unexpectedly. Restart the container to bring the working version back."}
             self.reply(200, json.dumps(s), "application/json")
         elif self.path == "/":
-            self.reply(200, page(re.sub(r":\d+$", "", self.headers.get("Host", ""))))
+            self.reply(200, page(re.sub(r":\d+$", "", self.headers.get("Host", ""))), extra=avaya_login.renewal(self))
         else:
             self.reply(404, "Not found", "text/plain")
 
     def do_POST(self):
-        if not self.allowed():
+        if avaya_login.post(self, "Avaya versions") or not avaya_login.allowed(self):
             return
-        # another website can't send this header, so it can't use the saved password
+        # another website can't send this header, so it can't use the login of this browser
         if self.headers.get("X-Avaya") != "1":
             return self.reply(403, "Not allowed", "text/plain")
         size = self.headers.get("Content-Length", "0")

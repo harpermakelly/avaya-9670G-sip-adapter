@@ -291,10 +291,14 @@ sub set_lines {    # lights of the line buttons: steady = the line the phone is 
 	my $line = $s->{avaya} && $s->{now} =~ /^[1-3]$/ && $s->{place} ne 'avaya-quiet' ? $s->{now} : 0;
 	my $waiting = $s->{avaya} && $s->{place} eq 'avaya-back' ? 1 : 0;    # back on a line with its call still on hold, so Hold comes here
 	if ("$mode $line $waiting" ne $lines) { $lines = "$mode $line $waiting"; print {$gk} "avayalines $lines\r\n"; }
-	my %code = (ring => '28', held => '2d', active => '2f', '' => '20');
+	my %code = (ring => '28', 'ring aside' => '2d', held => '2d', active => '2f', '' => '20');
 	for my $b (@buttons) {
 		my ($module, $button, $n) = @$b;
 		my $state = $is{$n} // '';
+		# The phone logs a call for every line button that flashes, without a name. So a first call only flashes on its own
+		# line, where it has one, and a second caller flashes on the phone's button and flutters on the SBM24's.
+		$state = '' if $state eq 'ring' && $s->{ringing} && $s->{now} eq $n;
+		$state = 'ring aside' if $state eq 'ring' && $module;
 		next if ($line_lit{"$module.$button"} // 'unknown') eq $state;
 		$line_lit{"$module.$button"} = $state;
 		printf {$gk} "avayasend a3%02x%s%02x\r\n", 0x80 + $module, $code{$state}, 2 * $button + 1;

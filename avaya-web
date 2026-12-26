@@ -1,10 +1,8 @@
 #!/usr/bin/python3
 """Web page for the buttons of the Avaya. Also used by install.sh: --init creates the button list, --write puts it in gnugk.ini
 and the picture where the phone fetches it."""
-import base64
 import datetime
 import hashlib
-import hmac
 import html
 import json
 import os
@@ -17,8 +15,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+sys.dont_write_bytecode = True
+sys.path.append("/opt/avaya-updater")
+import avaya_login  # noqa: E402
+
 STORE = "/etc/avaya-adapter/buttons.json"
-PASSWORD = "/etc/avaya-adapter/web-password"
 INI = "/etc/gnugk/gnugk.ini"
 HELPER = "/etc/avaya-helper.conf"
 PORT = 8043
@@ -401,8 +402,8 @@ header{position:sticky;top:0;z-index:2;background:var(--panel);border-bottom:1px
 .bar{max-width:920px;margin:0 auto;padding:12px 16px;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}.bar h1{margin:0 auto 0 0}.bar p{flex-basis:100%;margin:0;font-size:14px}
 .page{max-width:920px;margin:0 auto;padding:20px 16px 60vh;display:grid;grid-template-columns:190px minmax(0,1fr);gap:28px;align-items:start}
 nav{position:sticky;top:calc(var(--head,80px) + 20px);display:flex;flex-direction:column}nav a{padding:7px 10px;border-radius:6px;color:var(--ink);text-decoration:none}nav a:hover{background:var(--panel)}
-nav a[aria-current]{background:var(--panel);color:var(--accent);font-weight:600}nav a.out{margin-top:12px;color:var(--accent)}
-@media(max-width:720px){.page{grid-template-columns:minmax(0,1fr);gap:16px}nav{position:static;flex-direction:row;flex-wrap:wrap;gap:4px}nav a{padding:5px 9px;border:1px solid var(--line)}nav a.out{margin:0}}
+nav a[aria-current]{background:var(--panel);color:var(--accent);font-weight:600}nav a.out{margin-top:12px;color:var(--accent)}nav form{margin:12px 0 0 10px}
+@media(max-width:720px){.page{grid-template-columns:minmax(0,1fr);gap:16px}nav{position:static;flex-direction:row;flex-wrap:wrap;gap:4px}nav a{padding:5px 9px;border:1px solid var(--line)}nav a.out,nav form{margin:0}}
 h1{font-size:20px}h2{font-size:15px;margin:22px 0 8px}
 p{margin:0 0 12px}.soft{color:var(--soft)}.bad{color:var(--bad)}
 input,button{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);min-width:0}
@@ -421,13 +422,13 @@ canvas{display:block;width:100%;max-width:480px;aspect-ratio:4/3;background:#000
 .checks{display:flex;flex-wrap:wrap;gap:8px 20px}.checks input{margin-right:6px}.end{margin-top:28px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
 """
 SCRIPT = """
-document.getElementById('versions').href='http://'+location.hostname+':8044/';
+document.getElementById('versions').href=location.port?location.protocol+'//'+location.hostname+':8044/':'versions/'; // the second behind a web server
 const list=document.getElementById('list'),row=document.getElementById('row');
 document.getElementById('add').onclick=()=>{list.append(row.content.cloneNode(true));list.lastElementChild.querySelector('input').focus()};
 list.onclick=e=>{const b=e.target.closest('button');if(!b)return;const r=b.closest('.row');
  if(b.dataset.do==='remove')r.remove()};
 for(const s of document.querySelectorAll('.mod select')){const n=s.parentElement.querySelector('[name=mnumber]'),f=()=>{n.readOnly=s.value!=='Call';n.style.opacity=n.readOnly?.4:1};s.onchange=f;f()}
-setInterval(async()=>{try{const s=document.getElementById('status'),t=await(await fetch('/status')).text(),bad=t.startsWith('The phone refused');if(bad&&document.querySelector('[role=alert]'))return;s.textContent=t;s.className=bad?'bad':'soft'}catch(e){}},3000);
+setInterval(async()=>{try{const s=document.getElementById('status'),t=await(await fetch('status')).text(),bad=t.startsWith('The phone refused');if(bad&&document.querySelector('[role=alert]'))return;s.textContent=t;s.className=bad?'bad':'soft'}catch(e){}},3000);
 const $=id=>document.getElementById(id),head=document.querySelector('header'),form=$('config'),sections=[...document.querySelectorAll('details')],links=[...document.querySelectorAll('nav a[href^="#"]')];
 new ResizeObserver(()=>document.documentElement.style.setProperty('--head',head.offsetHeight+'px')).observe(head);
 let clicked=null;const mark=()=>{const y=head.offsetHeight+40,past=sections.filter(s=>s.getBoundingClientRect().top<y),now=clicked||(past.length?past[past.length-1]:sections[0]);for(const a of links)a.toggleAttribute('aria-current',a.hash==='#'+now.id)};
@@ -452,7 +453,9 @@ form.addEventListener('keydown',e=>{const g=e.target.closest('.grip');if(!g||!['
  if(row.matches('.mod'))put(row,o);else{up?row.after(o):row.before(o);touch()}});
 if(document.querySelector('[role=alert]'))touch();
 try{const was=JSON.parse(sessionStorage.getItem('was'));sessionStorage.removeItem('was');if(was){for(const s of sections)s.open=s.open||was.open.includes(s.id);scrollTo(0,was.y)}}catch(_){}mark();
-form.onsubmit=async e=>{e.preventDefault();if($('save').disabled)return;$('save').disabled=true;if(picnew&&!await savepicture()){$('save').disabled=false;show($('picture'));return}
+form.onsubmit=async e=>{e.preventDefault();if($('save').disabled)return;$('save').disabled=true;
+ try{const r=await fetch('status');if(r.status===401){alert(await r.text());$('save').disabled=false;return}}catch(_){}
+ if(picnew&&!await savepicture()){$('save').disabled=false;show($('picture'));return}
  try{sessionStorage.setItem('was',JSON.stringify({open:sections.filter(s=>s.open).map(s=>s.id),y:scrollY}))}catch(_){}unsaved=false;form.submit()};
 addEventListener('pageshow',()=>{$('save').disabled=false});addEventListener('beforeunload',e=>{if(unsaved)e.preventDefault()});
 const cv=$('canvas'),cx=cv.getContext('2d'),note=$('picnote'),W=cv.width,H=cv.height;let img=null,x=0,y=0,changed=false,drag=null;
@@ -473,13 +476,13 @@ const send=async(url,body)=>{const r=await fetch(url,{method:'POST',headers:{'X-
 for(const i of ['file','zoom','fill','minutes','dark','behind','cover','whole'])for(const w of ['input','click'])$(i).addEventListener(w,()=>{if(w==='input'||i==='cover'||i==='whole'){picnew=true;touch()}});
 cv.addEventListener('pointermove',()=>{if(drag){picnew=true;touch()}});cv.addEventListener('wheel',()=>{if(img){picnew=true;touch()}});
 const savepicture=async()=>{try{const body=img&&changed?await new Promise(d=>cv.toBlob(d,'image/jpeg',.9)):null;
- if(await send('/picture?minutes='+encodeURIComponent($('minutes').value)+'&dark='+encodeURIComponent($('dark').value)+'&behind='+($('behind').checked?'yes':'no'),body)){changed=picnew=false;$('picremove').hidden=false;return true}}catch(_){note.textContent='The adapter did not answer. Try again.';note.className='bad'}return false};
-$('picremove').onclick=async()=>{try{if(await send('/picture/remove')){img=null;changed=picnew=false;$('file').value='';$('adjust').hidden=cv.hidden=$('picremove').hidden=true}}catch(_){note.textContent='The adapter did not answer. Try again.';note.className='bad'}};
-$('textsend').onclick=async()=>{const n=$('textnote');n.textContent='Sending. This can take half a minute.';$('textsend').disabled=true;try{const r=await fetch('/message?title='+encodeURIComponent($('texttitle').value),{method:'POST',headers:{'X-Avaya':'1'},body:$('text').value});n.textContent=await r.text();n.className=r.ok?'soft':'bad';if(r.ok)$('text').value=''}catch(_){n.textContent='The adapter did not answer. Try again.';n.className='bad'}$('textsend').disabled=false};
-const again=async()=>{try{const r=await fetch('/restart/status'),t=await r.text(),busy=r.headers.get('X-Busy')==='yes';if(t){$('restartnote').textContent=t;$('restartnote').hidden=false}$('restart').disabled=busy;if(busy)setTimeout(again,2000)}catch(_){setTimeout(again,3000)}};
-$('restart').onclick=async()=>{if(!confirm((unsaved?'You have changes that are not saved yet. ':'')+'Restart the phone now? This takes a few minutes and clears its call log.'))return;$('restart').disabled=true;$('restartnote').textContent='Restarting the phone.';$('restartnote').hidden=false;try{await fetch('/restart',{method:'POST',headers:{'X-Avaya':'1'}})}catch(_){}setTimeout(again,1500)};again();
-if(!cv.hidden){const i=new Image();i.onload=()=>cx.drawImage(i,0,0);i.src='/picture.jpg?'+Date.now()}
-setInterval(async()=>{if(changed||picnew||$('picremove').hidden&&!note.dataset.live)return;try{const t=await(await fetch('/picture/status')).text();if(!changed&&note.className!=='bad')note.textContent=t}catch(_){}},4000);
+ if(await send('picture?minutes='+encodeURIComponent($('minutes').value)+'&dark='+encodeURIComponent($('dark').value)+'&behind='+($('behind').checked?'yes':'no'),body)){changed=picnew=false;$('picremove').hidden=false;return true}}catch(_){note.textContent='The adapter did not answer. Try again.';note.className='bad'}return false};
+$('picremove').onclick=async()=>{try{if(await send('picture/remove')){img=null;changed=picnew=false;$('file').value='';$('adjust').hidden=cv.hidden=$('picremove').hidden=true}}catch(_){note.textContent='The adapter did not answer. Try again.';note.className='bad'}};
+$('textsend').onclick=async()=>{const n=$('textnote');n.textContent='Sending. This can take half a minute.';$('textsend').disabled=true;try{const r=await fetch('message?title='+encodeURIComponent($('texttitle').value),{method:'POST',headers:{'X-Avaya':'1'},body:$('text').value});n.textContent=await r.text();n.className=r.ok?'soft':'bad';if(r.ok)$('text').value=''}catch(_){n.textContent='The adapter did not answer. Try again.';n.className='bad'}$('textsend').disabled=false};
+const again=async()=>{try{const r=await fetch('restart/status');if(r.status===401)return;const t=await r.text(),busy=r.headers.get('X-Busy')==='yes';if(t){$('restartnote').textContent=t;$('restartnote').hidden=false}$('restart').disabled=busy;if(busy)setTimeout(again,2000)}catch(_){setTimeout(again,3000)}};
+$('restart').onclick=async()=>{if(!confirm((unsaved?'You have changes that are not saved yet. ':'')+'Restart the phone now? This takes a few minutes and clears its call log.'))return;$('restart').disabled=true;$('restartnote').textContent='Restarting the phone.';$('restartnote').hidden=false;try{const r=await fetch('restart',{method:'POST',headers:{'X-Avaya':'1'}});if(!r.ok){$('restartnote').textContent=await r.text();$('restart').disabled=false;return}}catch(_){}setTimeout(again,1500)};again();
+if(!cv.hidden){const i=new Image();i.onload=()=>cx.drawImage(i,0,0);i.src='picture.jpg?'+Date.now()}
+setInterval(async()=>{if(changed||picnew||$('picremove').hidden&&!note.dataset.live)return;try{const r=await fetch('picture/status');if(!r.ok)return;const t=await r.text();if(!changed&&note.className!=='bad')note.textContent=t}catch(_){}},4000);
 """
 GRIP = '<button type="button" class="grip" aria-label="Move: drag, or use the arrow keys" title="Drag to move">⠿</button>'
 ROW = """<div class="row">""" + GRIP + """<input name="label" aria-label="Name" maxlength="13" value="{}"><input name="number" aria-label="Number" inputmode="tel" value="{}">
@@ -522,8 +525,8 @@ def page(data, status, error=""):
 <title>Avaya buttons</title><style>{STYLE}</style>
 <header><div class="bar"><h1>Avaya buttons</h1><span class="soft" id="unsaved" hidden>Not saved yet</span><button type="button" id="restart">Restart phone</button><button class="main" id="save" form="config">Save</button>
 <p class="soft" id="status" role="status">{e(status)}</p><p id="restartnote" role="status" hidden></p>{f'<p class="bad" role="alert">{e(error)}</p>' if error else ''}</div></header>
-<div class="page"><nav aria-label="Sections"><a href="#dials">Speed dials</a><a href="#sbm24">SBM24 side display</a><a href="#calls">Call buttons</a><a href="#forwarding">Forwarding</a><a href="#dialing">Voicemail and dialing</a><a href="#picture">Picture and dark screens</a><a href="#message">Send a message</a><a class="out" id="versions" href="/">Versions and updates</a></nav>
-<main><form method="post" action="/" id="config">
+<div class="page"><nav aria-label="Sections"><a href="#dials">Speed dials</a><a href="#sbm24">SBM24 side display</a><a href="#calls">Call buttons</a><a href="#forwarding">Forwarding</a><a href="#dialing">Voicemail and dialing</a><a href="#picture">Picture and dark screens</a><a href="#message">Send a message</a><a class="out" id="versions" href="/">Versions and updates</a><form method="post" action="logout"><button>Log out</button></form></nav>
+<main><form method="post" action="./" id="config">
 <details id="dials"><summary>Speed dials</summary><p class="soft">Shown on the phone in this order. Drag ⠿ to change it. Names can have 13 characters.</p>
 <div class="row head"><span></span><span>Name</span><span>Number</span></div><div id="list">{rows}</div><button type="button" id="add">Add speed dial</button></details>
 <details{' open' if "SBM24" in error else ''} id="sbm24"><summary>SBM24 side display</summary><p class="soft">Its {MODULE_BUTTONS} buttons. Drag ⠿ to move a button to another place. The ones there move one along, up to the first empty place. Rows left empty stay empty on the module. If the phone doesn’t accept a change here, the buttons from before come back by themselves.</p>
@@ -548,7 +551,7 @@ def page(data, status, error=""):
 <template id="row">{ROW.format('', '')}</template><script>{SCRIPT}</script></html>"""
 
 
-def handler(applier, password):
+def handler(applier):
     picture_lock = threading.Lock()
     restarts = []  # the avaya-restart that runs or ran last
 
@@ -567,20 +570,8 @@ def handler(applier, password):
             self.end_headers()
             self.wfile.write(body)
 
-        def allowed(self):
-            kind, _, token = self.headers.get("Authorization", "").partition(" ")
-            try:
-                given = base64.b64decode(token).partition(b":")[2] if kind == "Basic" else b""
-            except ValueError:
-                given = b""
-            if hmac.compare_digest(given, password):
-                return True
-            time.sleep(1)
-            self.reply(401, "Password needed", "text/plain", [("WWW-Authenticate", 'Basic realm="Avaya buttons"')])
-            return False
-
         def do_GET(self):
-            if not self.allowed():
+            if avaya_login.get(self, "Avaya buttons") or not avaya_login.allowed(self):
                 return
             if self.path == "/status":
                 self.reply(200, applier.status, "text/plain")
@@ -592,17 +583,16 @@ def handler(applier, password):
                 with open(PICTURE, "rb") as f:
                     self.reply(200, f.read(), "image/jpeg")
             elif self.path == "/":
-                self.reply(200, page(applier.refused or load(), "" if applier.refused else applier.status, applier.status if applier.refused else ""))
+                self.reply(200, page(applier.refused or load(), "" if applier.refused else applier.status, applier.status if applier.refused else ""), extra=avaya_login.renewal(self))
             else:
                 self.reply(404, "Not found", "text/plain")
 
         def do_POST(self):
-            if not self.allowed():
+            if avaya_login.post(self, "Avaya buttons") or not avaya_login.allowed(self):
                 return
-            # another website must not be able to post here with the saved password
-            origin = self.headers.get("Origin")
+            # another website must not be able to post here with the login of this browser
             url = urlsplit(self.path)
-            if url.path not in ("/", "/picture", "/picture/remove", "/restart", "/message") or (origin and origin.partition("://")[2] != self.headers.get("Host")):
+            if url.path not in ("/", "/picture", "/picture/remove", "/restart", "/message") or avaya_login.other_site(self):
                 return self.reply(403, "Not allowed", "text/plain")
             size = self.headers.get("Content-Length", "0" if url.path != "/" else "")
             if not size.isdigit() or int(size) > (MAX_BODY if url.path == "/" else MAX_PICTURE):
@@ -622,7 +612,7 @@ def handler(applier, password):
                 applier.save(check(data))
             except ValueError as e:
                 return self.reply(400, page(data, applier.status, str(e)))
-            self.reply(303, extra=[("Location", "/")])
+            self.reply(303, extra=[("Location", "./")])
 
         def message(self, text, title):
             if self.headers.get("X-Avaya") != "1":
@@ -677,13 +667,11 @@ def main():
         write_ini(data)
         publish_picture()
     else:
-        with open(PASSWORD, "rb") as f:
-            password = f.read().strip()
-        if not password:
+        if not avaya_login.read(avaya_login.PASSWORD):
             sys.exit("no password set")
         applier = Applier()
         applier.start()
-        ThreadingHTTPServer(("", PORT), handler(applier, password)).serve_forever()
+        ThreadingHTTPServer(("", PORT), handler(applier)).serve_forever()
 
 
 main()

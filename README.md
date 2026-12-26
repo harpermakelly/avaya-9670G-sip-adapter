@@ -93,6 +93,20 @@ padded with zeros to 4 digits: 201 logs in as 2010. This is only for the phone, 
 
 Open `http://192.168.10.11:8043` to choose speed dials, call buttons, SBM24 buttons, forwarding, and the picture.
 
+Log in with the password the installer showed. One login is good for this page and the versions page, and lasts 30 days after the last use.
+
+To use https, put a web server such as Caddy in front of both pages. The versions page has to be at `/versions/`:
+
+    phone.example.com {
+        redir /versions /versions/
+        handle_path /versions/* {
+            reverse_proxy 192.168.10.11:8044
+        }
+        reverse_proxy 192.168.10.11:8043
+    }
+
+The ports keep working next to it, with a login of their own.
+
 ### Updates
 
 Download the zip of the new release and upload it at `http://192.168.10.11:8044`. It has the same password as the buttons page. If the new version
