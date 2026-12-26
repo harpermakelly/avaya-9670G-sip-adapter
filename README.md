@@ -144,6 +144,8 @@ Start with `avaya-status` in the container. It checks every link from the phone 
 | No sound, or only one way | Let UDP through between phone, adapter and FreePBX, and don't put NAT between them. |
 | The clock is wrong | Set GMTOFFSET, or TIMEZONE for summer time, in `settings.env` and run `./install.sh` again. |
 | Redial or the call log misses a number | The phone doesn't log dialled numbers of one or two digits. Dial them with # at the end, such as 25#. |
+| A call made with a button is in the call log without the button's name | The phone takes the number from there when you dial it again, so the adapter only shows the number. Codes such as \*97 are not logged. |
+| Keys do nothing for a while, then all at once | Something held up the adapter, such as FreePBX or a host with a very busy disk. From 2.28 the adapter doesn't wait for its own disk. |
 | The second caller doesn't show up | Turn on call waiting for the extension in FreePBX. |
 | Buttons on the SBM24 don't work | Its cable goes from the phone's MOD port to the port with the phone icon, and its IEEE switch must be on H. |
 | The picture or a new setting doesn't show | The phone reads its settings only when it starts. Use Restart phone on the buttons page. |

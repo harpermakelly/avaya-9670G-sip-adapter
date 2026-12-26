@@ -21,7 +21,7 @@ that a real phone uses.** As root:
     simulator/setup.sh
     simulator/test.sh
 
-The setup compiles for 3 to 20 minutes. The test takes 4 minutes, makes nine kinds of calls, and prints `ok` or `FAIL` for each.
+The setup compiles for 3 to 20 minutes. The test takes 5 minutes, makes ten kinds of calls, and prints `ok` or `FAIL` for each.
 
 ## Use the phone
 
@@ -76,6 +76,9 @@ The phone does what recordings of a real 9670G showed:
 | `60 NN` | a button on the phone | `88` | asks if the line is open |
 | `61 NN` | a button on the SBM24 | `89` | opens the speaker, and **answers a ringing call** |
 | `81 02`, `81 01` | answer to `88`: open, closed | `84` | closes the line |
+
+A real phone adds a dialled number to its call log when `a3 83 04 42 a3 80 18 07` (dialling is done) comes first and then `a=NUMBER` on its line.
+It does that by itself for typed numbers. With a name next to the number the entry is there, but can't be dialled again.
 
 ## Where it differs from a real phone
 

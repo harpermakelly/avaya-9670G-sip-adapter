@@ -1,5 +1,5 @@
 #!/bin/bash
-# Makes calls with the simulated phone and checks what happens. About 4 minutes. Exits with 1 if something fails.
+# Makes calls with the simulated phone and checks what happens. About 5 minutes. Exits with 1 if something fails.
 cd "$(dirname "$(readlink -f "$0")")"
 O=$(mktemp); trap 'rm -f "$O"' EXIT; bad=0
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
@@ -23,6 +23,9 @@ check "outgoing call, sound both ways" "LOGGED IN" "> 100#" "wait:4" "wait:4" "$
 
 phone 100# wait:4 wait:4 down wait:1
 check "typing with the handset down opens the speaker" "SPEAKER ON" "wait:4" "wait:4" "$HEARD"
+
+phone up wait:1 call:100 wait:4 wait:4 down wait:1
+check "a whole number, shown for the call log" "> call:100" "^NUMBER ON SCREEN 100$" "wait:4" "$HEARD"
 
 later 6 ring 102; phone ring wait:1 up wait:2 wait:4 down wait:1
 check "incoming call" "^RINGING$" "> up" "wait:4" "$HEARD"
