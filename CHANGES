@@ -1,1 +1,3 @@
+2.24: Going back to a line with a call on hold leaves it on hold. The light of the Hold button is on, and Hold (on the phone or the SBM24) takes the call back. The same goes for a conference on hold, and for a line button pressed with the handset down. A line that is ringing is still answered by its button. Picking up the handset with a call on hold also takes it back, as before. Transfer and Conference now work while a call is on hold: they take it back first.
+
 First public version. Three lines, hold, transfer, conference, Drop and Drop all, speed dials, voicemail light, forwarding, DND, SBM24 buttons, text messages, and a web page for buttons and one for versions.

@@ -21,7 +21,7 @@ that a real phone uses.** As root:
     simulator/setup.sh
     simulator/test.sh
 
-The setup compiles for 3 to 20 minutes. The test takes 3 minutes, makes eight kinds of calls, and prints `ok` or `FAIL` for each.
+The setup compiles for 3 to 20 minutes. The test takes 4 minutes, makes nine kinds of calls, and prints `ok` or `FAIL` for each.
 
 ## Use the phone
 

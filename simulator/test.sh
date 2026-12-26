@@ -1,5 +1,5 @@
 #!/bin/bash
-# Makes calls with the simulated phone and checks what happens. About 3 minutes. Exits with 1 if something fails.
+# Makes calls with the simulated phone and checks what happens. About 4 minutes. Exits with 1 if something fails.
 cd "$(dirname "$(readlink -f "$0")")"
 O=$(mktemp); trap 'rm -f "$O"' EXIT; bad=0
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
@@ -33,8 +33,11 @@ check "caller gives up" "^RINGING$" "RINGING STOPPED"
 phone up wait:1 100# wait:4 button:Hold wait:2 wait:3 button:Hold wait:2 wait:4 down wait:1
 check "Hold and back" "> button" "wait:3" "$SILENT" "> button" "wait:4" "$HEARD"
 
-phone up wait:1 100# wait:4 "button:Line 2" wait:2 101# wait:5 "button:Line 1" wait:2 wait:4 down wait:1
-check "second line and back to the first" "> 101#" "$HEARD" "> button" "wait:4" "$HEARD"
+phone up wait:1 100# wait:4 "button:Line 2" wait:2 101# wait:5 "button:Line 1" wait:2 wait:3 button:Hold wait:2 wait:4 down wait:1
+check "second line, back to the first still on hold, Hold" "> 101#" "$HEARD" "> button" "wait:3" "$SILENT" "> button" "wait:4" "$HEARD"
+
+later 9 ring; phone up wait:1 100# wait:9 "button:Line 2" wait:2 wait:4 down wait:1
+check "a second caller is answered by the line button" "> button" "wait:4" "$HEARD"
 
 phone up wait:1 100# wait:4 button:Conference wait:2 101# wait:5 button:Conference wait:3 wait:4 down wait:1
 check "conference" "> 101#" "> button" "wait:4" "$HEARD"

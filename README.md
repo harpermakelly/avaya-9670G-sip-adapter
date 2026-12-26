@@ -19,6 +19,7 @@ It is built from [GNU Gatekeeper](https://www.gnugk.org/) with a patch for this 
 
 - Calls in and out (G.711), speakerphone, mute, caller ID, clock, contacts, call log, Redial
 - Three lines, Hold with the PBX's music, Transfer, Conference, Drop, Drop all
+- Going to another line puts your call on hold. It stays on hold when you come back, until you press Hold
 - Voicemail light and Message button, Do Not Disturb, Forward all, forward when busy or late
 - SBM24 button module, with lights
 - An idle picture on the screen, and text messages sent to the phone

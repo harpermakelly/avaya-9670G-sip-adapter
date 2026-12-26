@@ -133,7 +133,7 @@ sub look_at_lines {    # everything about the 3 lines, from Asterisk
 	my $bridge = $me->{BridgeId} // '';
 	$s{with} = [grep { $bridge ne '' && /^PJSIP/ && ($up->{$_}{BridgeId} // '') eq $bridge } sort keys %$up];
 	for (values %$up) { push @{$s{in}{$1}}, $_->{Channel} if $_->{Channel} =~ /^PJSIP/ && ($_->{Context} // '') eq 'avaya-room' && ($_->{ApplicationData} // '') =~ /^(\d+)/; }
-	$s{conference} = $s{avaya} && ($s{ROOM}{$s{now}} // '') ne '' && $s{place} =~ /^avaya-(line|quiet)$/;
+	$s{conference} = $s{avaya} && ($s{ROOM}{$s{now}} // '') ne '' && $s{place} =~ /^avaya-(talk|quiet)$/;
 	return \%s;
 }
 
@@ -152,10 +152,10 @@ sub off_hold {    # Asterisk can't move a phone that is in the hold steps, it wo
 	return $s;
 }
 
-sub to_line {    # a line button: what is on the phone now is put on hold, and the phone goes to line $n
+sub to_line {    # a line button: what is on the phone now is put on hold, and the phone goes to line $n. A call on hold there stays on hold.
 	my $n = $_[0];
 	my $s = look_at_lines();
-	return if !$s->{avaya} || $s->{ringing} || ($n eq $s->{now} && $s->{place} !~ /^avaya-(hold|quiet)$/);
+	return if !$s->{avaya} || $s->{ringing} || $n eq $s->{now};
 	# just answered, and Asterisk hasn't connected the two yet: moving the phone now would lose the caller
 	for (1 .. 15) {
 		last if $s->{conference} || @{$s->{with}} || !grep { $_->{ChannelStateDesc} eq 'Up' && ($_->{BridgeId} // '') eq '' && $_->{Channel} =~ /^PJSIP/
@@ -165,7 +165,7 @@ sub to_line {    # a line button: what is on the phone now is put on hold, and t
 		return if !$s->{avaya};
 	}
 	$s = off_hold($s);
-	return if !$s->{avaya} || ($n eq $s->{now} && $s->{place} !~ /^avaya-(hold|quiet)$/);
+	return if !$s->{avaya};
 	my @with = $s->{conference} ? () : @{$s->{with}};    # a conference stays where it is
 	my $phone = [$s->{avaya}, 'avaya-line', $n];
 	print "to line $n from line $s->{now}\n";
@@ -185,13 +185,14 @@ sub join_lines {    # Conference with more than one call: everyone comes togethe
 	my $now = $s->{now};
 	return if !$s->{avaya} || $s->{ringing} || $now !~ /^[1-3]$/;
 	my @others = grep { $_ != $now && ($s->{LINE}{$_} || $s->{ROOM}{$_}) } 1 .. 3;
-	return if !@others;
+	return consult($s) if !@others;
 	print "conference of the lines $now @others\n";
 	my $room = $s->{ROOM}{$now} // int(time * 10);
 	set_global("AVAYA_ROOM$now", $room);
 	my @come;
-	push @come, [$s->{avaya}, 'avaya-line', $now] if !$s->{conference} || $s->{place} eq 'avaya-quiet';
-	push @come, map { [$_, 'avaya-room', $room] } @{$s->{with}} if !$s->{conference};
+	push @come, [$s->{avaya}, 'avaya-talk', $now] if !$s->{conference} || $s->{place} eq 'avaya-quiet';
+	push @come, map { [$_, 'avaya-room', $room] } @{$s->{with}}, $s->{LINE}{$now} // () if !$s->{conference};
+	set_global("AVAYA_LINE$now", 'none');
 	for my $n (@others) {
 		push @come, map { [$_, 'avaya-room', $room] } $s->{LINE}{$n} // (), @{$s->{in}{$s->{ROOM}{$n} // ''} // []};
 		set_global("AVAYA_LINE$n", 'none'); set_global("AVAYA_ROOM$n", '');
@@ -199,18 +200,36 @@ sub join_lines {    # Conference with more than one call: everyone comes togethe
 	move_all(@come);
 }
 
-sub line_key {    # a feature button with several calls, or in a conference of several lines
+sub consult {    # Transfer or Conference with the call on hold: it comes back first, and then the third party is called as always
+	my ($s) = @_;
+	move([$s->{avaya}, 'avaya-talk', $s->{now}]) if $s->{avaya} && $s->{place} eq 'avaya-back';
+	for (1 .. 30) {
+		last if !$s->{avaya} || @{$s->{with}};
+		select undef, undef, undef, 0.1;
+		$s = look_at_lines();
+	}
+	if ($s->{avaya} && @{$s->{with}}) {
+		print "calling a third party\n";
+		@partner = @{$s->{with}};
+		ami('Action: PlayDTMF', "Channel: $s->{avaya}", "Digit: $_", 'Receive: true') for split //, 'B*1*1*#';
+	}
+	else { print {$gk} "avayaback\r\n"; }
+}
+
+sub line_key {    # a feature button with several calls, in a conference of several lines, or with a call on hold
 	my $key = $_[0];
 	return join_lines() if $key eq 'C';
 	my $s = look_at_lines();
 	if ($key eq 'D') {    # the same as hanging up, so the calls on other lines stay
 		print "Drop\n";
-		hang_up($s->{avaya}) if $s->{avaya} && !$s->{ringing};
+		hang_up($s->{place} eq 'avaya-back' ? $s->{LINE}{$s->{now}} // () : (), $s->{avaya}) if $s->{avaya} && !$s->{ringing};
 		return;
 	}
-	return if !$s->{conference};
-	if ($key eq 'A') { move([$s->{avaya}, $s->{place} eq 'avaya-quiet' ? ('avaya-line', $s->{now}) : ('avaya-quiet', 's')]); }
-	else { print "no Transfer in a conference\n"; }
+	if ($s->{conference} && $key eq 'B') { print "no Transfer in a conference\n"; }
+	elsif ($key eq 'B') { consult(off_hold($s)); }
+	elsif ($s->{conference} || $s->{place} eq 'avaya-back') {
+		move([$s->{avaya}, $s->{place} =~ /^avaya-(back|quiet)$/ ? ('avaya-talk', $s->{now}) : ('avaya-quiet', 's')]);
+	}
 }
 
 sub hang_up { ami('Action: Hangup', "Channel: $_") for @_; }
@@ -251,7 +270,7 @@ sub set_lines {    # lights of the line buttons: steady = the line the phone is 
 	set_global('AVAYA_LINES', $on) if value('AVAYA_LINES') ne $on;
 	my $s = look_at_lines();
 	@partner = @{$s->{with}} if @{$s->{with}};
-	set_hold_light($s->{avaya} && $s->{place} =~ /^avaya-(hold|quiet)$/);
+	set_hold_light($s->{avaya} && $s->{place} =~ /^avaya-(hold|back|quiet)$/);
 	return if !$on;
 	my %is;
 	for my $n (1 .. 3) {
@@ -270,7 +289,8 @@ sub set_lines {    # lights of the line buttons: steady = the line the phone is 
 	my $more = grep { $_ ne $s->{now} && $is{$_} && $is{$_} eq 'held' } 1 .. 3;
 	my $mode = $s->{conference} ? 2 : $s->{avaya} && $more ? 1 : 0;
 	my $line = $s->{avaya} && $s->{now} =~ /^[1-3]$/ && $s->{place} ne 'avaya-quiet' ? $s->{now} : 0;
-	if ("$mode $line" ne $lines) { print {$gk} "avayalines $mode $line\r\n"; $lines = "$mode $line"; }
+	my $waiting = $s->{avaya} && $s->{place} eq 'avaya-back' ? 1 : 0;    # back on a line with its call still on hold, so Hold comes here
+	if ("$mode $line $waiting" ne $lines) { $lines = "$mode $line $waiting"; print {$gk} "avayalines $lines\r\n"; }
 	my %code = (ring => '28', held => '2d', active => '2f', '' => '20');
 	for my $b (@buttons) {
 		my ($module, $button, $n) = @$b;
@@ -287,7 +307,7 @@ sub set_lines {    # lights of the line buttons: steady = the line the phone is 
 			print "second call, on line $new\n";
 			show_on_top("Line $new: " . join ' ', grep { $_ ne '' && $_ ne '<unknown>' } map { $who->{$_} // '' } qw(CallerIDName CallerIDNum));
 		}
-		if (!$ring_on || ($s->{place} =~ /^avaya-(hold|quiet)$/ && time >= $ring_on)) {
+		if (!$ring_on || ($s->{place} =~ /^avaya-(hold|back|quiet)$/ && time >= $ring_on)) {
 			print {$gk} "avayasend 4b\r\n";
 			($ring_off, $ring_on) = (time + 1.2, time + 4);
 		}
@@ -318,7 +338,7 @@ sub numbers_on_calls {    # who the Avaya is talking to, calling, or called by
 	delete @dialled{grep { !$up{$_} } keys %dialled};
 	$answered{$avaya} //= $with[0] if @with == 1;
 	my %by_line = map { $_ => 1 } grep { ($up{$_}{Context} // '') =~ /^avaya-(park|room)$/ } keys %up;    # on hold or in a conference on one of the 3 lines
-	$by_line{$_} = 1 for grep { $avaya && ($up{$avaya}{Context} // '') eq 'avaya-line' } @with;
+	$by_line{$_} = 1 for grep { $avaya && ($up{$avaya}{Context} // '') eq 'avaya-talk' } @with;
 	$numbers{$_} = 1 for grep { /^\+?[0-9*]+$/ } map { $dialled{$_} // $up{$_}{CallerIDNum} // '' } keys %by_line;
 	for my $ch (@channels) {
 		my $data = $ch->{ApplicationData} // '';
@@ -419,8 +439,8 @@ while (1) {
 					$next = 0;
 				}
 				elsif ($line =~ /^Avaya(Ring|Dial)\|([0-9*]+)$/) { ($waiting, $name, $asked, $due) = ($2, $1 eq 'Ring' ? 'Voicemail' : 'Pick up', 0, time + 0.5); }
-				elsif ($line =~ /^AvayaLine\|([1-3])$/) { to_line($1); $look = time + 0.3; }
-				elsif ($line =~ /^AvayaKey\|([A-D])$/) { line_key($1); $look = time + 0.3; }
+				elsif ($line =~ /^AvayaLine\|([1-3])$/) { to_line($1); $lines = ''; $look = time + 0.3; }
+				elsif ($line =~ /^AvayaKey\|([A-D])$/) { line_key($1); $lines = ''; $look = time + 0.3; }
 				elsif ($line =~ /^AvayaOpened$/) { $waiting = ''; }    # the gatekeeper dials it
 			}
 		}
