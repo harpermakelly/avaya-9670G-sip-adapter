@@ -16,6 +16,10 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 
 [ -f settings.env ] || [ ! -f /etc/avaya-adapter/settings.env ] || install -m 600 /etc/avaya-adapter/settings.env settings.env
 [ -f settings.env ] || die "copy settings.env.example to settings.env and fill it in first"
+# A settings.env from before these existed must not bring the password back
+for v in AUTH_PROXY LOGOUT_URL; do
+	grep -q "^$v=" settings.env || { l=$(grep "^$v=" /etc/avaya-adapter/settings.env 2>/dev/null) && printf '\n%s\n' "$l" >>settings.env; } || true
+done
 . ./settings.env
 [[ "${EXT:-}" =~ ^[0-9]{2,10}$ ]] || die "EXT must be a number"
 # Without a login of its own, the phone uses 4 digits: 201 becomes 2010, 25 becomes 2500.
@@ -27,8 +31,10 @@ if [ -z "${PHONE_LOGIN:-}" ]; then PHONE_LOGIN=${EXT}00; PHONE_LOGIN=${PHONE_LOG
 [[ "${PBX_PORT:-}" =~ ^[0-9]+$ ]] || die "PBX_PORT must be a number"
 [[ "${GMTOFFSET:-}" =~ ^-?[0-9]{1,2}:[0-9]{2}$ ]] || die "GMTOFFSET must look like -5:00"
 # Settings that older settings.env files don't have
-FEATURE_BUTTONS=${FEATURE_BUTTONS:-yes}; SPEED_DIALS=${SPEED_DIALS:-}; VOICEMAIL=${VOICEMAIL:-*97}; TIMEZONE=${TIMEZONE:-}; WEB_PASSWORD=${WEB_PASSWORD:-}
+FEATURE_BUTTONS=${FEATURE_BUTTONS:-yes}; SPEED_DIALS=${SPEED_DIALS:-}; VOICEMAIL=${VOICEMAIL:-*97}; TIMEZONE=${TIMEZONE:-}; WEB_PASSWORD=${WEB_PASSWORD:-}; AUTH_PROXY=${AUTH_PROXY:-}; LOGOUT_URL=${LOGOUT_URL:-}
 [[ "$VOICEMAIL" =~ ^[0-9*]+$ ]] || die "VOICEMAIL must be a number, such as *97"
+[[ -z "$AUTH_PROXY" || "$AUTH_PROXY" =~ ^[0-9]+(\.[0-9]+){3}(,\ *[0-9]+(\.[0-9]+){3})*$ ]] || die "AUTH_PROXY must be an IP address, or several with commas between"
+[[ -z "$LOGOUT_URL" || "$LOGOUT_URL" == https://* ]] || die "LOGOUT_URL must start with https://"
 [ -z "$TIMEZONE" ] || [ -f "/usr/share/zoneinfo/$TIMEZONE" ] || die "unknown TIMEZONE $TIMEZONE"
 for s in $SPEED_DIALS; do [[ "$s" =~ ^[A-Za-z0-9_-]{1,13}=[0-9*]+$ ]] || die "SPEED_DIALS must look like: Desk=201 Office=202"; done
 [ "$(wc -w <<<"$SPEED_DIALS")" -le 12 ] || die "at most 12 SPEED_DIALS"
@@ -124,7 +130,9 @@ install -m 755 avaya-web /usr/local/bin/
 install -d -m 700 /etc/avaya-adapter
 /usr/local/bin/avaya-web --init "$SPEED_DIALS" "$FEATURE_BUTTONS" "$VOICEMAIL"
 /usr/local/bin/avaya-web --write
-if [ -n "$WEB_PASSWORD" ]; then printf '%s\n' "$WEB_PASSWORD" >/etc/avaya-adapter/web-password
+# With a login server there is no password. The updater deletes the old one once logging in that way has worked.
+if [ -n "$AUTH_PROXY" ]; then :
+elif [ -n "$WEB_PASSWORD" ]; then printf '%s\n' "$WEB_PASSWORD" >/etc/avaya-adapter/web-password
 elif [ ! -s /etc/avaya-adapter/web-password ]; then head -c 9 /dev/urandom | base64 | tr -dc A-Za-z0-9 >/etc/avaya-adapter/web-password; fi
 install -m 644 templates/avaya-web.service /etc/systemd/system/avaya-web.service
 
@@ -158,5 +166,6 @@ for _ in $(seq 8); do sleep 4; /usr/local/bin/avaya-status >/dev/null && break; 
 systemctl restart avaya-updater
 [ -n "${AVAYA_UPDATER:-}" ] || $U/avaya-updater --installed .
 echo "Phone login: $PHONE_LOGIN  (FreePBX extension: $EXT)"
-echo "Web pages, password $(cat /etc/avaya-adapter/web-password):"
+if [ -n "$AUTH_PROXY" ]; then echo "The web pages only open through the web server at $AUTH_PROXY, after logging in at the login server."
+else echo "Web pages, password $(cat /etc/avaya-adapter/web-password):"; fi
 ip -o -4 addr show scope global | sed -n 's|.* inet \([0-9.]*\)/.*|  buttons http://\1:8043   versions http://\1:8044|p'

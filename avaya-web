@@ -402,8 +402,8 @@ header{position:sticky;top:0;z-index:2;background:var(--panel);border-bottom:1px
 .bar{max-width:920px;margin:0 auto;padding:12px 16px;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}.bar h1{margin:0 auto 0 0}.bar p{flex-basis:100%;margin:0;font-size:14px}
 .page{max-width:920px;margin:0 auto;padding:20px 16px 60vh;display:grid;grid-template-columns:190px minmax(0,1fr);gap:28px;align-items:start}
 nav{position:sticky;top:calc(var(--head,80px) + 20px);display:flex;flex-direction:column}nav a{padding:7px 10px;border-radius:6px;color:var(--ink);text-decoration:none}nav a:hover{background:var(--panel)}
-nav a[aria-current]{background:var(--panel);color:var(--accent);font-weight:600}nav a.out{margin-top:12px;color:var(--accent)}nav form{margin:12px 0 0 10px}
-@media(max-width:720px){.page{grid-template-columns:minmax(0,1fr);gap:16px}nav{position:static;flex-direction:row;flex-wrap:wrap;gap:4px}nav a{padding:5px 9px;border:1px solid var(--line)}nav a.out,nav form{margin:0}}
+nav a[aria-current]{background:var(--panel);color:var(--accent);font-weight:600}nav a.out{margin-top:12px;color:var(--accent)}nav #out{margin:12px 0 0 10px;display:flex;gap:10px;align-items:center;color:var(--soft)}
+@media(max-width:720px){.page{grid-template-columns:minmax(0,1fr);gap:16px}nav{position:static;flex-direction:row;flex-wrap:wrap;gap:4px}nav a{padding:5px 9px;border:1px solid var(--line)}nav a.out,nav #out{margin:0}}
 h1{font-size:20px}h2{font-size:15px;margin:22px 0 8px}
 p{margin:0 0 12px}.soft{color:var(--soft)}.bad{color:var(--bad)}
 input,button{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);min-width:0}
@@ -428,7 +428,7 @@ document.getElementById('add').onclick=()=>{list.append(row.content.cloneNode(tr
 list.onclick=e=>{const b=e.target.closest('button');if(!b)return;const r=b.closest('.row');
  if(b.dataset.do==='remove')r.remove()};
 for(const s of document.querySelectorAll('.mod select')){const n=s.parentElement.querySelector('[name=mnumber]'),f=()=>{n.readOnly=s.value!=='Call';n.style.opacity=n.readOnly?.4:1};s.onchange=f;f()}
-setInterval(async()=>{try{const s=document.getElementById('status'),t=await(await fetch('status')).text(),bad=t.startsWith('The phone refused');if(bad&&document.querySelector('[role=alert]'))return;s.textContent=t;s.className=bad?'bad':'soft'}catch(e){}},3000);
+setInterval(async()=>{try{const s=document.getElementById('status'),t=await(await ask('status')).text(),bad=t.startsWith('The phone refused');if(bad&&document.querySelector('[role=alert]'))return;s.textContent=t;s.className=bad?'bad':'soft'}catch(e){}},3000);
 const $=id=>document.getElementById(id),head=document.querySelector('header'),form=$('config'),sections=[...document.querySelectorAll('details')],links=[...document.querySelectorAll('nav a[href^="#"]')];
 new ResizeObserver(()=>document.documentElement.style.setProperty('--head',head.offsetHeight+'px')).observe(head);
 let clicked=null;const mark=()=>{const y=head.offsetHeight+40,past=sections.filter(s=>s.getBoundingClientRect().top<y),now=clicked||(past.length?past[past.length-1]:sections[0]);for(const a of links)a.toggleAttribute('aria-current',a.hash==='#'+now.id)};
@@ -454,7 +454,7 @@ form.addEventListener('keydown',e=>{const g=e.target.closest('.grip');if(!g||!['
 if(document.querySelector('[role=alert]'))touch();
 try{const was=JSON.parse(sessionStorage.getItem('was'));sessionStorage.removeItem('was');if(was){for(const s of sections)s.open=s.open||was.open.includes(s.id);scrollTo(0,was.y)}}catch(_){}mark();
 form.onsubmit=async e=>{e.preventDefault();if($('save').disabled)return;$('save').disabled=true;
- try{const r=await fetch('status');if(r.status===401){alert(await r.text());$('save').disabled=false;return}}catch(_){}
+ try{const r=await ask('status');if(r.status===401){alert('You are logged out. Log in again in another tab, then try this once more.');$('save').disabled=false;return}}catch(_){}
  if(picnew&&!await savepicture()){$('save').disabled=false;show($('picture'));return}
  try{sessionStorage.setItem('was',JSON.stringify({open:sections.filter(s=>s.open).map(s=>s.id),y:scrollY}))}catch(_){}unsaved=false;form.submit()};
 addEventListener('pageshow',()=>{$('save').disabled=false});addEventListener('beforeunload',e=>{if(unsaved)e.preventDefault()});
@@ -472,17 +472,17 @@ $('fill').oninput=()=>{changed=!!img;draw()};$('cover').onclick=()=>place(most()
 cv.onpointerdown=e=>{if(!img)return;cv.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY]};
 cv.onpointermove=e=>{if(!drag)return;const k=W/cv.clientWidth;x+=(e.clientX-drag[0])*k;y+=(e.clientY-drag[1])*k;drag=[e.clientX,e.clientY];changed=true;draw()};cv.onpointerup=cv.onpointercancel=()=>{drag=null};
 cv.onwheel=e=>{if(!img)return;e.preventDefault();const r=cv.getBoundingClientRect(),k=W/r.width;zoomTo(Math.min(4*most(),Math.max(least(),scale()*Math.exp(-e.deltaY/500))),(e.clientX-r.left)*k,(e.clientY-r.top)*k)};
-const send=async(url,body)=>{const r=await fetch(url,{method:'POST',headers:{'X-Avaya':'1'},body}),t=await r.text();note.textContent=t;note.className=r.ok?'soft':'bad';return r.ok};
+const send=async(url,body)=>{const r=await ask(url,{method:'POST',headers:{'X-Avaya':'1'},body}),t=await r.text();note.textContent=t;note.className=r.ok?'soft':'bad';return r.ok};
 for(const i of ['file','zoom','fill','minutes','dark','behind','cover','whole'])for(const w of ['input','click'])$(i).addEventListener(w,()=>{if(w==='input'||i==='cover'||i==='whole'){picnew=true;touch()}});
 cv.addEventListener('pointermove',()=>{if(drag){picnew=true;touch()}});cv.addEventListener('wheel',()=>{if(img){picnew=true;touch()}});
 const savepicture=async()=>{try{const body=img&&changed?await new Promise(d=>cv.toBlob(d,'image/jpeg',.9)):null;
  if(await send('picture?minutes='+encodeURIComponent($('minutes').value)+'&dark='+encodeURIComponent($('dark').value)+'&behind='+($('behind').checked?'yes':'no'),body)){changed=picnew=false;$('picremove').hidden=false;return true}}catch(_){note.textContent='The adapter did not answer. Try again.';note.className='bad'}return false};
 $('picremove').onclick=async()=>{try{if(await send('picture/remove')){img=null;changed=picnew=false;$('file').value='';$('adjust').hidden=cv.hidden=$('picremove').hidden=true}}catch(_){note.textContent='The adapter did not answer. Try again.';note.className='bad'}};
-$('textsend').onclick=async()=>{const n=$('textnote');n.textContent='Sending. This can take half a minute.';$('textsend').disabled=true;try{const r=await fetch('message?title='+encodeURIComponent($('texttitle').value),{method:'POST',headers:{'X-Avaya':'1'},body:$('text').value});n.textContent=await r.text();n.className=r.ok?'soft':'bad';if(r.ok)$('text').value=''}catch(_){n.textContent='The adapter did not answer. Try again.';n.className='bad'}$('textsend').disabled=false};
-const again=async()=>{try{const r=await fetch('restart/status');if(r.status===401)return;const t=await r.text(),busy=r.headers.get('X-Busy')==='yes';if(t){$('restartnote').textContent=t;$('restartnote').hidden=false}$('restart').disabled=busy;if(busy)setTimeout(again,2000)}catch(_){setTimeout(again,3000)}};
-$('restart').onclick=async()=>{if(!confirm((unsaved?'You have changes that are not saved yet. ':'')+'Restart the phone now? This takes a few minutes and clears its call log.'))return;$('restart').disabled=true;$('restartnote').textContent='Restarting the phone.';$('restartnote').hidden=false;try{const r=await fetch('restart',{method:'POST',headers:{'X-Avaya':'1'}});if(!r.ok){$('restartnote').textContent=await r.text();$('restart').disabled=false;return}}catch(_){}setTimeout(again,1500)};again();
+$('textsend').onclick=async()=>{const n=$('textnote');n.textContent='Sending. This can take half a minute.';$('textsend').disabled=true;try{const r=await ask('message?title='+encodeURIComponent($('texttitle').value),{method:'POST',headers:{'X-Avaya':'1'},body:$('text').value});n.textContent=await r.text();n.className=r.ok?'soft':'bad';if(r.ok)$('text').value=''}catch(_){n.textContent='The adapter did not answer. Try again.';n.className='bad'}$('textsend').disabled=false};
+const again=async()=>{try{const r=await ask('restart/status');if(r.status===401)return;const t=await r.text(),busy=r.headers.get('X-Busy')==='yes';if(t){$('restartnote').textContent=t;$('restartnote').hidden=false}$('restart').disabled=busy;if(busy)setTimeout(again,2000)}catch(_){setTimeout(again,3000)}};
+$('restart').onclick=async()=>{if(!confirm((unsaved?'You have changes that are not saved yet. ':'')+'Restart the phone now? This takes a few minutes and clears its call log.'))return;$('restart').disabled=true;$('restartnote').textContent='Restarting the phone.';$('restartnote').hidden=false;try{const r=await ask('restart',{method:'POST',headers:{'X-Avaya':'1'}});if(!r.ok){$('restartnote').textContent=await r.text();$('restart').disabled=false;return}}catch(_){}setTimeout(again,1500)};again();
 if(!cv.hidden){const i=new Image();i.onload=()=>cx.drawImage(i,0,0);i.src='picture.jpg?'+Date.now()}
-setInterval(async()=>{if(changed||picnew||$('picremove').hidden&&!note.dataset.live)return;try{const r=await fetch('picture/status');if(!r.ok)return;const t=await r.text();if(!changed&&note.className!=='bad')note.textContent=t}catch(_){}},4000);
+setInterval(async()=>{if(changed||picnew||$('picremove').hidden&&!note.dataset.live)return;try{const r=await ask('picture/status');if(!r.ok)return;const t=await r.text();if(!changed&&note.className!=='bad')note.textContent=t}catch(_){}},4000);
 """
 GRIP = '<button type="button" class="grip" aria-label="Move: drag, or use the arrow keys" title="Drag to move">⠿</button>'
 ROW = """<div class="row">""" + GRIP + """<input name="label" aria-label="Name" maxlength="13" value="{}"><input name="number" aria-label="Number" inputmode="tel" value="{}">
@@ -517,7 +517,7 @@ def picture_section():
 <div class="end" style="margin-top:16px"><button type="button" id="picremove"{'' if has else ' hidden'}>Remove picture</button><span class="soft">Save it, then restart the phone, which reads this only when it starts.</span></div></details>"""
 
 
-def page(data, status, error=""):
+def page(data, status, corner, error=""):
     e = html.escape
     checks = "".join(f'<label><input type="checkbox" name="feature" value="{n}"{" checked" if n in data["features"] else ""}>{n}</label>' for n, _ in FEATURES)
     rows = "".join(ROW.format(e(b["label"]), e(b["number"])) for b in data["buttons"])
@@ -525,7 +525,7 @@ def page(data, status, error=""):
 <title>Avaya buttons</title><style>{STYLE}</style>
 <header><div class="bar"><h1>Avaya buttons</h1><span class="soft" id="unsaved" hidden>Not saved yet</span><button type="button" id="restart">Restart phone</button><button class="main" id="save" form="config">Save</button>
 <p class="soft" id="status" role="status">{e(status)}</p><p id="restartnote" role="status" hidden></p>{f'<p class="bad" role="alert">{e(error)}</p>' if error else ''}</div></header>
-<div class="page"><nav aria-label="Sections"><a href="#dials">Speed dials</a><a href="#sbm24">SBM24 side display</a><a href="#calls">Call buttons</a><a href="#forwarding">Forwarding</a><a href="#dialing">Voicemail and dialing</a><a href="#picture">Picture and dark screens</a><a href="#message">Send a message</a><a class="out" id="versions" href="/">Versions and updates</a><form method="post" action="logout"><button>Log out</button></form></nav>
+<div class="page"><nav aria-label="Sections"><a href="#dials">Speed dials</a><a href="#sbm24">SBM24 side display</a><a href="#calls">Call buttons</a><a href="#forwarding">Forwarding</a><a href="#dialing">Voicemail and dialing</a><a href="#picture">Picture and dark screens</a><a href="#message">Send a message</a><a class="out" id="versions" href="/">Versions and updates</a>{corner}</nav>
 <main><form method="post" action="./" id="config">
 <details id="dials"><summary>Speed dials</summary><p class="soft">Shown on the phone in this order. Drag ⠿ to change it. Names can have 13 characters.</p>
 <div class="row head"><span></span><span>Name</span><span>Number</span></div><div id="list">{rows}</div><button type="button" id="add">Add speed dial</button></details>
@@ -548,7 +548,7 @@ def page(data, status, error=""):
 <label class="soft" for="text">Message</label>
 <textarea id="text" rows="2" maxlength="400" style="margin-top:4px"></textarea>
 <div class="end" style="margin-top:12px"><button type="button" id="textsend">Send message</button><span class="soft" id="textnote" role="status"></span></div></details></main></div>
-<template id="row">{ROW.format('', '')}</template><script>{SCRIPT}</script></html>"""
+<template id="row">{ROW.format('', '')}</template><script>{avaya_login.ASK}{SCRIPT}</script></html>"""
 
 
 def handler(applier):
@@ -583,7 +583,7 @@ def handler(applier):
                 with open(PICTURE, "rb") as f:
                     self.reply(200, f.read(), "image/jpeg")
             elif self.path == "/":
-                self.reply(200, page(applier.refused or load(), "" if applier.refused else applier.status, applier.status if applier.refused else ""), extra=avaya_login.renewal(self))
+                self.reply(200, page(applier.refused or load(), "" if applier.refused else applier.status, avaya_login.corner(self), applier.status if applier.refused else ""), extra=avaya_login.renewal(self))
             else:
                 self.reply(404, "Not found", "text/plain")
 
@@ -611,7 +611,7 @@ def handler(applier):
             try:
                 applier.save(check(data))
             except ValueError as e:
-                return self.reply(400, page(data, applier.status, str(e)))
+                return self.reply(400, page(data, applier.status, avaya_login.corner(self), str(e)))
             self.reply(303, extra=[("Location", "./")])
 
         def message(self, text, title):
@@ -667,8 +667,6 @@ def main():
         write_ini(data)
         publish_picture()
     else:
-        if not avaya_login.read(avaya_login.PASSWORD):
-            sys.exit("no password set")
         applier = Applier()
         applier.start()
         ThreadingHTTPServer(("", PORT), handler(applier)).serve_forever()

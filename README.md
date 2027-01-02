@@ -105,11 +105,46 @@ To use https, put a web server such as Caddy in front of both pages. The version
         reverse_proxy 192.168.10.11:8043
     }
 
-The ports keep working next to it, with a login of their own.
+The ports keep working next to it, with the same password.
+
+### Log in with Authelia instead of the password
+
+If you have a login server such as [Authelia](https://www.authelia.com), it can decide who gets in. The pages then have no password, and only open
+through your web server. With Caddy, use 2.11.4 or newer, as
+[versions before 2.11.2 can pass on a made-up name](https://nvd.nist.gov/vuln/detail/cve-2026-30851):
+
+    phone.example.com {
+        route {
+            request_header -Remote-User
+            forward_auth 192.168.20.6:9091 {
+                uri /api/authz/forward-auth
+                copy_headers Remote-User
+            }
+            redir /versions /versions/
+            handle_path /versions/* {
+                reverse_proxy 192.168.10.11:8044
+            }
+            reverse_proxy 192.168.10.11:8043
+        }
+    }
+
+The `route` block matters: without it Caddy changes the order, and removes the name that Authelia sent.
+
+Then add the address Caddy has when it connects to the adapter to `/etc/avaya-adapter/settings.env` in the container. It counts at once, without a restart:
+
+    AUTH_PROXY=192.168.20.5
+    LOGOUT_URL=https://auth.example.com/logout
+
+- Give Authelia a rule for `phone.example.com` that only lets in the people who may change the phone. Everyone it lets in can also install versions.
+- The pages believe the `Remote-User` header only from that address. Every site on that web server has to remove or replace it, and nothing else may
+  use the address, such as a router that hides other computers behind it (NAT).
+- The first time the page opens this way, the adapter deletes its old password. To go back to a password, empty AUTH_PROXY and write a new password
+  to `/etc/avaya-adapter/web-password`.
+- Between Caddy and the adapter it is plain http, so keep that on a network or tunnel you trust.
 
 ### Updates
 
-Download the zip of the new release and upload it at `http://192.168.10.11:8044`. It has the same password as the buttons page. If the new version
+Download the zip of the new release and upload it at `http://192.168.10.11:8044`. You log in as on the buttons page. If the new version
 doesn't start, the old one comes back by itself. `avaya-rollback` goes back by hand.
 
 The page only installs packages that were signed with the same key as the one you installed, because a package runs as root. Releases are all signed with this
@@ -137,6 +172,7 @@ Start with `avaya-status` in the container. It checks every link from the phone 
 
 | Problem | What to do |
 |---|---|
+| "No entry from here" | AUTH_PROXY is set, so open the pages through your web server. If you did, AUTH_PROXY has another address than the one it connects from, or Remote-User doesn't arrive. |
 | "not signed in to FreePBX" | Check the extension, secret and PBX_PORT. Then check whether FreePBX's firewall or fail2ban blocks the adapter: `fail2ban-client unban 192.168.10.11` on FreePBX. |
 | The phone never asks for its settings | It doesn't know the adapter's address. Check option 242, or enter it on the phone. Phone and adapter must reach each other on TCP 80 and 1720 and UDP 1719. |
 | Login error on the phone | Use the phone login, not the FreePBX extension (201 is 2010 by default). Leave `Authenticators=desECB,DES` in `gnugk.ini` as it is, because the phone fails with other ciphers. |

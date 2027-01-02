@@ -42,6 +42,7 @@ KEY = HOME + "/release-key.pem"
 CONF = "/etc/avaya-adapter"
 SETTINGS = CONF + "/settings.env"
 NEW_SETTINGS, OLD_SETTINGS = HOME + "/settings-new.env", HOME + "/settings-old.env"
+LOGIN_FROM = (2, 26)  # the buttons pages before it only know the password
 SETTINGS_FROM = (2, 0)  # the first version whose settings can be changed from here
 BUTTONS = CONF + "/buttons.json"
 VERSION_FILE = "/opt/avaya-adapter/version"
@@ -247,8 +248,10 @@ def tools():
 
 
 def fingerprint():
-    """Of the settings a stored version was made with. With other settings it has to be installed again."""
-    return hashlib.sha256((read(SETTINGS, "") or "").encode()).hexdigest()
+    """Of the settings a stored version was made with. With other settings it has to be installed again.
+    Who may log in to these pages is not part of a version."""
+    text = re.sub(r"^(AUTH_PROXY|LOGOUT_URL)=.*(\n|\Z)", "", read(SETTINGS, "") or "", flags=re.M)
+    return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
 def keep():
@@ -299,6 +302,22 @@ def adapt_buttons(version):
     write(BUTTONS, json.dumps(data, indent=1))
 
 
+def drop_password():
+    """With a login server, no password may be left, and no page that still takes one."""
+    if avaya_login.proxies() is None:
+        return
+    avaya_login.forget_password()
+    if key_of(current() or "0.0") < LOGIN_FROM:
+        run("systemctl", "disable", "-q", "--now", "avaya-web")
+    old = read(SETTINGS, "") or ""
+    new = re.sub(r"^WEB_PASSWORD=.+$", "WEB_PASSWORD=", old, flags=re.M)
+    if new != old:
+        ready = [v for v in stored() if is_ready(v)]
+        write(SETTINGS, new + "\n")
+        for v in ready:
+            write(folder(v) + "/settings-hash", fingerprint())
+
+
 def stop_all():
     for s in reversed(SERVICES[:2] + OPTIONAL):
         run("systemctl", "stop", s)
@@ -309,6 +328,8 @@ def start_all():
     for s in SERVICES:
         if s in OPTIONAL and not os.path.exists(f"{UNITS}/{s}.service"):
             continue
+        if s == "avaya-web" and avaya_login.proxies() is not None and key_of(current() or "0.0") < LOGIN_FROM:
+            continue  # it would let people in with the password
         run("systemctl", "enable", "-q", s)
         run("systemctl", "restart", s)
         if s == "gnugk":
@@ -551,6 +572,7 @@ def apply(version, settings=None):
                 else:
                     set_status("failed", f"Version {version} was not installed: {reason}. {back}", **info)
                 return False
+            drop_password()
             if old != version:
                 write(HOME + "/before", old)
             os.unlink(HOME + "/unfinished")
@@ -634,7 +656,7 @@ button{cursor:pointer}button.main{background:var(--accent);border-color:var(--ac
 #dots i:nth-child(2){animation-delay:.2s}#dots i:nth-child(3){animation-delay:.4s}@keyframes dot{0%,60%,100%{opacity:.25;translate:0}30%{opacity:1;translate:0 -4px}}
 @media(prefers-reduced-motion:reduce){@keyframes dot{0%,100%{opacity:.25}50%{opacity:1}}}
 #box p{margin:0}#box{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:16px 0}
-#out{display:block;float:right;margin-top:-32px}
+#out{display:flex;gap:10px;align-items:center;float:right;margin-top:-32px;color:var(--soft)}#out form{display:block}
 ul{list-style:none;margin:0;padding:0}li{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:12px 0;border-top:1px solid var(--line)}
 li p{margin:0}li button{white-space:nowrap;flex-shrink:0}form{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}form label{display:grid;gap:4px;align-content:start}form div{grid-column:1/-1}.up{display:flex;gap:8px;flex-wrap:wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:var(--soft)}
 """
@@ -645,7 +667,7 @@ const show=(t,bad)=>{$('status').textContent=t;$('status').className=bad?'bad':'
 const box=(on,p)=>{$('box').className=on?'on':'';if(p==null){$('bar').removeAttribute('value');$('percent').textContent=''}else{$('bar').value=p;$('percent').textContent=p+'%'}
  document.title=on?(p==null?'':p+'% ')+'Installing':'Avaya versions'};
 const lock=on=>document.querySelectorAll('button').forEach(b=>b.disabled=on);
-const send=async(url,body)=>{const r=await fetch(url,{method:'POST',headers:{'X-Avaya':'1'},body});const t=await r.text();if(!r.ok)throw Object.assign(new Error(t),{status:r.status});return t};
+const send=async(url,body)=>{const r=await ask(url,{method:'POST',headers:{'X-Avaya':'1'},body});const t=await r.text();if(!r.ok)throw Object.assign(new Error(t),{status:r.status});return t};
 const begin=async v=>{lock(true);try{await send('apply/'+v);running=true;show('Starting.');box(true,0);$('box').scrollIntoView({block:'center'})}catch(e){show(e.message,true);lock(false)}};
 document.querySelectorAll('[data-version]').forEach(b=>b.onclick=()=>{if(confirm(b.dataset.ask))begin(b.dataset.version)});
 if($('settings'))$('settings').onsubmit=async v=>{v.preventDefault();const d=Object.fromEntries(new FormData($('settings')));
@@ -655,13 +677,13 @@ $('upload').onclick=async()=>{const f=$('file').files[0];if(!f)return show('Choo
  try{let v;try{v=await send('upload',f)}catch(e){if(e.status!==409)throw e;if(!confirm(e.message)){lock(false);return show('Nothing was replaced.')}v=await send('upload?replace',f)}
   if(confirm('This is version '+v+', and it is genuine and complete. Install it now?'))await begin(v);else location.reload()}
  catch(e){show(e.message,true);lock(false)}};
-setInterval(async()=>{if(!running)return;try{const r=await fetch('status');if(r.status===401)return location.reload();const s=await r.json();show(s.text,s.state==='failed');box(s.state==='running',s.percent);
+setInterval(async()=>{if(!running)return;try{const r=await ask('status');if(r.status===401)return location.reload();const s=await r.json();show(s.text,s.state==='failed');box(s.state==='running',s.percent);
  if(s.state!=='running'){running=false;setTimeout(()=>location.reload(),1500)}}catch(e){show('Waiting for the adapter to answer again.')}},2000);
 if(running){lock(true);box(true)}
 """
 
 
-def page(host):
+def page(host, corner):
     e = html.escape
     now, before, s = current(), read(HOME + "/before"), status()
     running = busy()
@@ -675,6 +697,8 @@ def page(host):
         rows += f'<li><div><p><b>{e(v)}</b> <span class="soft">{state}</span></p><p class="soft">{e(notes)}</p></div>{button}</li>'
     log = (read(LOG, "") or "")[-3000:] if s.get("state") == "failed" else ""
     buttons = f'<p><a id="buttons" href="http://{e(host)}:{BUTTONS_PORT}/">Buttons page</a></p>' if os.path.exists(f"{UNITS}/avaya-web.service") else ""
+    if avaya_login.proxies() is not None and key_of(now or "0.0") < LOGIN_FROM:
+        buttons = "<p>This version has no buttons page while AUTH_PROXY is set, because it only knows the old password. The phone keeps its buttons.</p>"
     form = f"""<h2>Extension and phone login</h2><p class="soft">Make or change the extension in FreePBX first. If FreePBX doesn’t accept it, the old settings come back by themselves.</p>
 <form id="settings" autocomplete="off"><label>Extension in FreePBX<input name="ext" inputmode="numeric" required value="{e(setting('EXT'))}"></label>
 <label>Its secret<input name="secret" type="password" autocomplete="new-password" placeholder="Leave empty to keep it"></label>
@@ -683,7 +707,7 @@ def page(host):
 <div><button class="main">Save and restart</button></div></form>""" if key_of(now or "0.0") >= SETTINGS_FROM else ""
     return f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Avaya versions</title><style>{STYLE}</style><main><h1>Avaya versions</h1>
-<form method="post" action="logout" id="out"><button>Log out</button></form>
+{corner}
 <p class="soft">Version {e(now or "none")} is running.</p>{buttons}
 <div id="box" class="{'on' if running else ''}"><p id="warn">Working on it. The phone will log out and back in.</p>
 <p id="status" role="status" class="{'bad' if s.get('state') == 'failed' else ''}">{e(s.get('text') or 'Nothing has been changed from here yet.')}</p>
@@ -691,8 +715,8 @@ def page(host):
 {f'<details><summary>What the installer said</summary><pre>{e(log)}</pre></details>' if log else ''}
 <h2>Install a new version</h2><p class="soft">The zip is checked before anything is replaced. If the new version fails to start, the current one comes back by itself.</p>
 <div class="up"><input type="file" id="file" accept=".zip" aria-label="Zip file"><button class="main" id="upload">Upload</button></div>
-<h2>Versions</h2><p class="soft">Settings, buttons and this password stay the same when you switch.</p><ul>{rows}</ul>{form}</main>
-<script>{SCRIPT.replace('RUNNING', 'true' if running else 'false')}</script></html>"""
+<h2>Versions</h2><p class="soft">Settings, buttons and how you log in here stay the same when you switch.</p><ul>{rows}</ul>{form}</main>
+<script>{avaya_login.ASK}{SCRIPT.replace('RUNNING', 'true' if running else 'false')}</script></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -721,7 +745,9 @@ class Handler(BaseHTTPRequestHandler):
                 s = {"state": "failed", "text": "The change stopped unexpectedly. Restart the container to bring the working version back."}
             self.reply(200, json.dumps(s), "application/json")
         elif self.path == "/":
-            self.reply(200, page(re.sub(r":\d+$", "", self.headers.get("Host", ""))), extra=avaya_login.renewal(self))
+            if not busy():
+                drop_password()
+            self.reply(200, page(re.sub(r":\d+$", "", self.headers.get("Host", "")), avaya_login.corner(self)), extra=avaya_login.renewal(self))
         else:
             self.reply(404, "Not found", "text/plain")
 
