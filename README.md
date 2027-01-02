@@ -180,6 +180,7 @@ Start with `avaya-status` in the container. It checks every link from the phone 
 | The phone stays at "Connecting" | The adapter has to open a connection to the phone on TCP 1720. Look for a firewall or VLAN rule between them. |
 | No sound, or only one way | Let UDP through between phone, adapter and FreePBX, and don't put NAT between them. |
 | The clock is wrong | Set GMTOFFSET, or TIMEZONE for summer time, in `settings.env` and run `./install.sh` again. |
+| No Redial button on the phone's screen | After a restart, the phone shows it once a number was typed on its keypad. From then on it also lists calls made with buttons. The call log and the Redial button you can add on the buttons page work without that. |
 | Redial or the call log misses a number | The phone doesn't log dialled numbers of one or two digits. Dial them with # at the end, such as 25#. |
 | A call made with a button is in the call log without the button's name | The phone takes the number from there when you dial it again, so the adapter only shows the number. Codes such as \*97 are not logged. |
 | Keys do nothing for a while, then all at once | Something held up the adapter, such as FreePBX or a host with a very busy disk. From 2.28 the adapter doesn't wait for its own disk. |
