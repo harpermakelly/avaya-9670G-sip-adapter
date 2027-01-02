@@ -133,8 +133,9 @@ The `route` block matters: without it Caddy changes the order, and removes the n
 Then add the address Caddy has when it connects to the adapter to `/etc/avaya-adapter/settings.env` in the container. It counts at once, without a restart:
 
     AUTH_PROXY=192.168.20.5
-    LOGOUT_URL=https://auth.example.com/logout
+    LOGOUT_URL=https://auth.example.com/logout?rd=https://phone.example.com/
 
+- The address after `?rd=` is where you land after logging in again. Without it you stay on the page of Authelia.
 - Give Authelia a rule for `phone.example.com` that only lets in the people who may change the phone. Everyone it lets in can also install versions.
 - The pages believe the `Remote-User` header only from that address. Every site on that web server has to remove or replace it, and nothing else may
   use the address, such as a router that hides other computers behind it (NAT).
